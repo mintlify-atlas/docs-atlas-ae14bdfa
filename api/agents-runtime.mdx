@@ -1,0 +1,370 @@
+---
+title: "@electric-ax/agents-runtime: runtime package reference"
+description: "Reference for @electric-ax/agents-runtime: install, createRuntimeHandler, createRuntimeRouter, registerTypes, drainWakes, and all package exports."
+---
+
+The `@electric-ax/agents-runtime` package provides the runtime infrastructure for Electric Agents — durable entity handlers backed by append-only streams. Each entity owns a stream; on every wake the runtime materializes that stream into typed TanStack DB collections, builds a `HandlerContext`, and calls your entity's `handler(ctx, wake)` entrypoint. This page documents the package's install requirements, the two factory functions (`createRuntimeHandler` and `createRuntimeRouter`), their configuration options, the returned handler methods, and the full export list.
+
+## Installation
+
+```bash
+pnpm add @electric-ax/agents-runtime
+```
+
+Peer dependency: `@tanstack/db >= 0.5.33`
+
+## Quick start
+
+```typescript
+import http from 'node:http'
+import { z } from 'zod'
+import { createRuntimeHandler, defineEntity } from '@electric-ax/agents-runtime'
+
+defineEntity(`assistant`, {
+  description: `Simple durable chat assistant`,
+
+  state: {
+    status: {
+      schema: z.object({
+        key: z.string(),
+        value: z.enum([`idle`, `working`]),
+      }),
+      type: `status`,
+      primaryKey: `key`,
+    },
+  },
+
+  async handler(ctx) {
+    if (!ctx.db.collections.status.get(`current`)) {
+      ctx.db.actions.status_insert({ row: { key: `current`, value: `idle` } })
+    }
+
+    ctx.useAgent({
+      systemPrompt: `You are a helpful assistant.`,
+      model: `claude-sonnet-4-5-20250929`,
+      tools: [...ctx.electricTools],
+    })
+
+    await ctx.agent.run()
+  },
+})
+
+const runtime = createRuntimeHandler({
+  baseUrl: `http://127.0.0.1:4437`,
+  serveEndpoint: `http://127.0.0.1:3000/webhook`,
+})
+
+await runtime.registerTypes()
+
+const server = http.createServer(async (req, res) => {
+  if (req.url === `/webhook` && req.method === `POST`) {
+    await runtime.onEnter(req, res)
+    return
+  }
+  res.writeHead(404)
+  res.end()
+})
+
+server.listen(3000, `127.0.0.1`)
+```
+
+---
+
+## `createRuntimeHandler(config)`
+
+Creates a `RuntimeHandler` — a webhook entrypoint that Electric Agents calls when an entity is woken. `RuntimeHandler` extends `RuntimeRouter` with a Node HTTP compatibility adapter (`onEnter`).
+
+```typescript
+import { createRuntimeHandler } from '@electric-ax/agents-runtime'
+
+const runtime = createRuntimeHandler({
+  baseUrl: `http://127.0.0.1:4437`,
+  serveEndpoint: `http://127.0.0.1:3000/webhook`,
+})
+```
+
+### `RuntimeHandlerConfig`
+
+`RuntimeHandlerConfig` is an alias for `RuntimeRouterConfig`. All fields are the same.
+
+<ParamField path="baseUrl" type="string" required>
+  Base URL of the durable streams server (e.g., `http://localhost:4437`).
+</ParamField>
+
+<ParamField path="serveEndpoint" type="string">
+  Full webhook callback URL exposed by your application. Used for entity-type subscription registration with the server. Example: `http://127.0.0.1:3000/webhook`.
+</ParamField>
+
+<ParamField path="webhookPath" type="string">
+  Path matched by `handleRequest()`. Defaults to the pathname from `serveEndpoint`, falling back to `/electric-agents`.
+</ParamField>
+
+<ParamField path="registry" type="EntityRegistry">
+  A runtime-local `EntityRegistry` instance. When omitted, the global default registry (populated by top-level `defineEntity` calls) is used.
+</ParamField>
+
+<ParamField path="idleTimeout" type="number" default="20000">
+  Idle timeout in milliseconds before a wake is closed.
+</ParamField>
+
+<ParamField path="heartbeatInterval" type="number" default="30000">
+  Heartbeat interval in milliseconds for long-running wakes.
+</ParamField>
+
+<ParamField path="createElectricTools" type="(context) => AgentTool[] | Promise<AgentTool[]>">
+  Optional factory called before each handler execution. Use this to inject runtime tools (e.g., schedule management) into `ctx.electricTools`.
+
+  <Expandable title="context fields">
+    <ParamField path="context.entityUrl" type="string">
+      URL identifying the entity being woken.
+    </ParamField>
+    <ParamField path="context.entityType" type="string">
+      Entity type name.
+    </ParamField>
+    <ParamField path="context.args" type="Readonly<Record<string, unknown>>">
+      Immutable spawn arguments.
+    </ParamField>
+    <ParamField path="context.db" type="EntityStreamDBWithActions">
+      The entity's materialized StreamDB.
+    </ParamField>
+    <ParamField path="context.events" type="Array<ChangeEvent>">
+      Events that triggered this wake.
+    </ParamField>
+    <ParamField path="context.upsertCronSchedule" type="(opts) => Promise<{ txid: string }>">
+      Create or update a cron schedule.
+    </ParamField>
+    <ParamField path="context.upsertFutureSendSchedule" type="(opts) => Promise<{ txid: string }>">
+      Create or update a delayed send schedule.
+    </ParamField>
+    <ParamField path="context.deleteSchedule" type="(opts) => Promise<{ txid: string }>">
+      Delete a schedule by ID.
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField path="onWakeError" type="(error: Error) => boolean | void">
+  Observer for background wake failures. Return `true` to mark the error as handled and prevent it being rethrown during `drainWakes()`.
+</ParamField>
+
+<ParamField path="registrationConcurrency" type="number" default="8">
+  Maximum number of concurrent entity-type registrations during `registerTypes()`.
+</ParamField>
+
+<ParamField path="subscriptionPathForType" type="(typeName: string) => string">
+  Override the webhook subscription path used per entity type. Defaults to `/${typeName}/**`.
+</ParamField>
+
+### `RuntimeHandler` methods
+
+`RuntimeHandler` extends `RuntimeRouter` and adds the Node HTTP adapter.
+
+#### `onEnter(req, res)`
+
+```typescript
+onEnter(req: IncomingMessage, res: ServerResponse): Promise<void>
+```
+
+Node HTTP adapter for webhook delivery. Reads the request body, parses the JSON notification, and routes it to the appropriate entity handler. Use this in a `http.createServer` callback.
+
+```typescript
+const server = http.createServer(async (req, res) => {
+  if (req.url === `/webhook` && req.method === `POST`) {
+    await runtime.onEnter(req, res)
+    return
+  }
+  res.writeHead(404).end()
+})
+```
+
+#### `registerTypes()`
+
+```typescript
+registerTypes(): Promise<void>
+```
+
+Registers all entity types (from the global registry or a `registry` option) with the durable streams server. Also creates per-type webhook subscriptions when `serveEndpoint` is configured. Call this once at startup before accepting requests.
+
+```typescript
+await runtime.registerTypes()
+```
+
+<Note>
+  `registerTypes()` throws if any entity type fails to register. Partially registered types are reported in the error message.
+</Note>
+
+#### `handleRequest(request)`
+
+```typescript
+handleRequest(request: Request): Promise<Response | null>
+```
+
+Fetch-native route handler. Returns `null` when the request path does not match `webhookPath`. Integrate with fetch-based frameworks (Bun, Cloudflare Workers, TanStack Start) using this method.
+
+```typescript
+export default {
+  async fetch(request: Request) {
+    const response = await runtime.handleRequest(request)
+    if (response) return response
+    return new Response(`Not found`, { status: 404 })
+  },
+}
+```
+
+#### `handleWebhookRequest(request)`
+
+```typescript
+handleWebhookRequest(request: Request): Promise<Response>
+```
+
+Handles a webhook wake request directly without route matching. Returns HTTP 405 for non-POST requests and HTTP 400 for invalid JSON. Returns HTTP 503 when the entity type is not registered.
+
+#### `dispatchWebhookWake(notification)`
+
+```typescript
+dispatchWebhookWake(notification: WebhookNotification): void
+```
+
+Synchronously dispatches an already-parsed `WebhookNotification` without awaiting completion. The wake runs in the background; use `drainWakes()` to wait for it.
+
+#### `drainWakes()`
+
+```typescript
+drainWakes(): Promise<void>
+```
+
+Waits for all in-flight webhook wake handlers to complete. Throws accumulated wake errors that were not handled by `onWakeError`. Use at shutdown or after test scenarios.
+
+#### `waitForSettled()`
+
+```typescript
+waitForSettled(): Promise<void>
+```
+
+Friendly alias for `drainWakes()` for callers that care about runtime quiescence.
+
+#### `abortWakes()`
+
+```typescript
+abortWakes(): void
+```
+
+Aborts all in-flight wakes via their abort controllers. Use during fast shutdown to avoid waiting for long-running handlers.
+
+#### `debugState()`
+
+```typescript
+debugState(): RuntimeDebugState
+```
+
+Returns a snapshot of internal state useful for tests and shutdown diagnostics.
+
+```typescript
+type RuntimeDebugState = {
+  pendingWakeCount: number
+  pendingWakeLabels: string[]
+  wakeErrorCount: number
+  typeNames: string[]
+}
+```
+
+#### `typeNames`
+
+`readonly Array<string>` — names of all registered entity types.
+
+---
+
+## `createRuntimeRouter(config)`
+
+Creates a `RuntimeRouter` — the fetch-native subset of `RuntimeHandler` without the Node HTTP adapter. Use `createRuntimeRouter` when deploying to edge runtimes (Cloudflare Workers, Bun, Deno) or any framework that works with the `Request`/`Response` web APIs.
+
+```typescript
+import { createRuntimeRouter } from '@electric-ax/agents-runtime'
+
+const router = createRuntimeRouter({
+  baseUrl: `http://127.0.0.1:4437`,
+  serveEndpoint: `https://my-app.workers.dev/webhook`,
+})
+
+await router.registerTypes()
+
+export default {
+  async fetch(request: Request) {
+    const response = await router.handleRequest(request)
+    return response ?? new Response(`Not found`, { status: 404 })
+  },
+}
+```
+
+`RuntimeRouter` has all the same methods as `RuntimeHandler` except `onEnter`. See the `RuntimeHandler` methods section above — they apply equally to `RuntimeRouter`.
+
+---
+
+## Export summary
+
+The following symbols are exported from `@electric-ax/agents-runtime`. This list covers the most commonly used exports; the full set is in `src/index.ts`.
+
+### Runtime factories
+
+| Export | Kind | Description |
+|---|---|---|
+| `createRuntimeHandler` | function | Creates a Node-compatible webhook handler |
+| `createRuntimeRouter` | function | Creates a fetch-native webhook router |
+
+### Entity definition
+
+| Export | Kind | Description |
+|---|---|---|
+| `defineEntity` | function | Register an entity type with the default registry |
+| `EntityRegistry` | class | Isolated registry for entity type definitions |
+| `createEntityRegistry` | function | Create a new isolated `EntityRegistry` |
+| `getEntityType` | function | Look up an entity type by name (default registry) |
+| `listEntityTypes` | function | List all registered entity types (default registry) |
+| `clearRegistry` | function | Clear the default registry (useful in tests) |
+| `resolveDefine` | function | Returns the `define` function for a registry or the default |
+
+### Wake processing
+
+| Export | Kind | Description |
+|---|---|---|
+| `processWake` | function | Process a durable wake notification (lower-level) |
+| `processWebhookWake` | function | Process a webhook wake notification |
+| `createWakeSession` | function | Create a `WakeSession` for manual wake lifecycle management |
+
+### Context and agents
+
+| Export | Kind | Description |
+|---|---|---|
+| `createHandlerContext` | function | Construct a `HandlerContext` (testing and custom runtimes) |
+
+### Observation sources
+
+| Export | Kind | Description |
+|---|---|---|
+| `entity` | function | Observation source targeting a single entity |
+| `entities` | function | Observation source targeting multiple entities |
+| `tagged` | function | Observation source targeting entities by tag |
+| `cron` | function | Observation source for cron-triggered wakes |
+| `db` | function | Observation source for a shared state stream |
+| `codingSession` | function | Observation source for a coding-session entity |
+
+### Runtime server client
+
+| Export | Kind | Description |
+|---|---|---|
+| `createRuntimeServerClient` | function | HTTP client for the agents server REST API |
+| `createAgentsClient` | function | Higher-level agents client |
+
+### Timeline helpers (used by the UI layer)
+
+| Export | Kind | Description |
+|---|---|---|
+| `createEntityIncludesQuery` | function | Query builder for entity timeline includes |
+| `getEntityState` | function | Derive entity state from runs and inbox |
+| `normalizeEntityTimelineData` | function | Normalize raw timeline data |
+| `buildSections` | function | Build timeline sections for display |
+| `timelineToMessages` | function | Convert timeline entries to LLM messages |
+| `materializeTimeline` | function | Materialize a timeline from stream data |
+
+### Types
+
+All types exported from `@electric-ax/agents-runtime` are documented in [defineEntity: declare agent entity types](/api/define-entity) and [HandlerContext: the entity handler API](/api/handler-context). Key types include `HandlerContext`, `EntityDefinition`, `AgentConfig`, `WakeEvent`, `Wake`, `SharedStateHandle`, `EntityHandle`, and `AgentRunResult`.

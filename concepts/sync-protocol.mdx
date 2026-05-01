@@ -1,0 +1,177 @@
+---
+title: "Electric's HTTP sync protocol: offsets and messages"
+description: "Understand how Electric's HTTP streaming protocol works, including offsets, message types, long-polling, shape handles, and the ShapeStream state machine."
+---
+
+Electric's sync protocol is a plain HTTP API — no WebSockets, no proprietary binary framing. Clients issue `GET /v1/shape` requests, read a stream of JSON messages, then long-poll for live updates. This page explains every piece of the protocol: how offsets work as a cursor, what message types the server sends, how the `live` parameter enables real-time delivery, and how the TypeScript client's state machine manages the full lifecycle.
+
+## The HTTP endpoint
+
+All shape sync happens through one endpoint:
+
+```
+GET /v1/shape
+```
+
+The shape you want is described by query parameters (`table`, `where`, `columns`). The `offset` parameter is your position cursor.
+
+## Offsets
+
+An **offset** is a cursor into the shape log. Electric uses offsets — not timestamps — to track where in the log each client is.
+
+| Offset value | Meaning |
+|---|---|
+| `-1` | Start from the very beginning. Requests the full initial snapshot. |
+| `now` | Skip historical data. Receive an immediate `up-to-date` message with the latest continuation offset. Useful with `log=changes_only`. |
+| `{tx}_{op}` | Continue from a specific position, e.g. `26800584_4`. The format encodes a transaction offset and an operation position within that transaction. |
+
+Internally, Electric represents offsets as a `(tx_offset, op_offset)` pair. The text encoding on the wire is `tx_offset_op_offset`, for example `26800584_4`.
+
+<Note>
+When `offset` is anything other than `-1` or `now`, you **must** also supply the `handle` query parameter. This tells Electric which shape log you are resuming.
+</Note>
+
+## Initial request
+
+To start syncing a shape from scratch, set `offset=-1`:
+
+```bash
+curl -i 'http://localhost:3000/v1/shape?table=todos&offset=-1'
+```
+
+The server responds with a batch of messages covering the current snapshot of matching rows, followed by an `up-to-date` control message. The response headers include:
+
+- `electric-handle` — the shape handle you must echo on subsequent requests.
+- `electric-offset` — the offset of the last message in the batch; use this as your next `offset`.
+- `electric-schema` — a JSON-encoded schema of the table columns.
+
+## Message types
+
+Every response body is a JSON array of message objects. There are two categories:
+
+### Change messages
+
+Change messages carry row-level data. Each has a `headers` object with an `operation` field:
+
+| Operation | Description |
+|---|---|
+| `insert` | A row was inserted. `value` contains the full row. |
+| `update` | A row was updated. `value` contains primary key and changed columns (or full row when `replica=full`). |
+| `delete` | A row was deleted. `value` contains primary key only (or full row when `replica=full`). |
+
+```json
+[
+  {
+    "headers": { "operation": "insert", "lsn": "1234", "op_position": 0 },
+    "key": "issue-1",
+    "value": { "id": "issue-1", "title": "Electric", "status": "backlog" }
+  },
+  {
+    "headers": { "operation": "update", "lsn": "1235", "op_position": 0 },
+    "key": "issue-1",
+    "value": { "id": "issue-1", "status": "in_progress" }
+  }
+]
+```
+
+### Control messages
+
+Control messages carry instructions to the client rather than row data. The `headers.control` field names the type:
+
+| Control type | Description |
+|---|---|
+| `up-to-date` | The client has caught up to HEAD. All buffered changes can now be applied. |
+| `must-refetch` | The shape log was invalidated. Discard local data and re-sync from `offset=-1`. |
+
+```json
+[
+  { "headers": { "control": "up-to-date" } }
+]
+```
+
+The `up-to-date` message is the signal that a consistent snapshot has been delivered. The TypeScript `Shape` class (wrapping `ShapeStream`) waits for this message before notifying React or other subscribers — this prevents rendering a partial view.
+
+## The `live` parameter (long-polling)
+
+Once you have received an `up-to-date` message, you switch to **live mode** by adding `live=true` to your request. In live mode, Electric holds the HTTP connection open and waits for new changes to arrive, implementing long-polling:
+
+```bash
+# Continue syncing in live mode
+curl -i 'http://localhost:3000/v1/shape?table=todos&handle=3833821-1721812114261&offset=26800584_4&live=true'
+```
+
+When new data arrives, Electric flushes the batch and closes the response. Your client records the new offset and immediately sends another live request. This cycle repeats indefinitely.
+
+When no data arrives within the server's timeout window (default 20 seconds), the server responds with an empty body and an `up-to-date` message, and the client re-polls.
+
+### Server-Sent Events (SSE)
+
+If you prefer a persistent streaming connection instead of repeated long-polls, add `live_sse=true` along with `live=true`. Electric will use the SSE format (`text/event-stream`) and push updates as they arrive, with keep-alive comments every 21 seconds:
+
+```
+data: {"headers":{"operation":"insert"},"key":"1","value":{"id":"1","title":"Buy milk"}}
+
+: keep-alive
+```
+
+<Note>
+SSE requires your reverse proxy to be configured for streaming without buffering (e.g. `proxy_buffering off` in Nginx, `flush_interval -1` in Caddy).
+</Note>
+
+## Log mode and `replica=full`
+
+Two additional parameters affect how the shape log is built:
+
+| Parameter | Values | Effect |
+|---|---|---|
+| `log` | `full` (default), `changes_only` | `changes_only` skips the initial snapshot. Useful for event streams or when combined with `offset=now`. |
+| `replica` | `default` (default), `full` | `full` sends the complete row on updates and deletes, and adds `old_value` to update messages. |
+
+## Shape handles and 409 Gone
+
+Shape handles identify a specific shape log on the server. When the server expires a shape (e.g. after a schema migration), it responds with **HTTP 409**. The response body contains a `must-refetch` control message. The `electric-handle` response header may contain the replacement handle.
+
+On a 409, your client should:
+
+1. Discard all locally cached rows for the shape.
+2. Re-request with `offset=-1`, using the new handle from the response header if present.
+
+## The ShapeStream state machine
+
+The TypeScript `ShapeStream` class in `@electric-sql/client` implements the full protocol as a seven-state machine:
+
+| Group | State | Kind | Description |
+|---|---|---|---|
+| Fetching | InitialState | `initial` | No data yet; waiting for first server response |
+| Fetching | SyncingState | `syncing` | Received first response; catching up to HEAD |
+| Fetching | StaleRetryState | `stale-retry` | Response was stale (cached); retrying with cache buster |
+| Active | LiveState | `live` | Up-to-date; streaming new changes via long-poll |
+| Active | ReplayingState | `replaying` | Re-fetching from cache after a pause/resume |
+| Delegate | PausedState | `paused` | Suspended; wraps and preserves the previous state |
+| Delegate | ErrorState | `error` | Failed; wraps the previous state and the error |
+
+The high-level flow:
+
+```
+Initial ──response──► Syncing ──up-to-date──► Live
+              │                                 │
+              └──stale──► StaleRetry            │
+                              │                 │
+              Syncing ◄──response──┘            │
+                                                │
+Any ──────pause──────► Paused ───resume───► (previous)
+Any ──────error──────► Error  ───retry────► (previous)
+Any ──markMustRefetch─► Initial (offset = -1)
+```
+
+Key properties of the state machine:
+
+- **Immutable transitions** — every state transition creates a new state object; existing states are never mutated.
+- **Pause/resume round-trip** — `state.pause().resume()` returns the original state (reference equality).
+- **Error recovery** — `state.toErrorState(err).retry()` returns the original state.
+- **markMustRefetch always resets** — regardless of current state, a 409 drives the stream back to `InitialState` with `offset = -1`.
+- **No notify before first up-to-date** — the `Shape` class suppresses subscriber notifications until the first `up-to-date` control message arrives, ensuring subscribers never see a partial snapshot.
+
+<Warning>
+The `ShapeStream` state machine is the single source of truth in the TypeScript client. Read `packages/typescript-client/SPEC.md` before modifying client fetch logic — the invariants there must hold after every transition.
+</Warning>

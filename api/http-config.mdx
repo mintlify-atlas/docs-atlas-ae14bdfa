@@ -1,0 +1,183 @@
+---
+title: "Electric sync service environment variable reference"
+description: "Environment variables and deployment options for the Electric sync service, including database connection, authentication, security, and monitoring settings."
+---
+
+The Electric sync service is configured entirely through environment variables. This page covers every variable you need to run Electric, from the required database connection to optional security, monitoring, and multi-source settings. Docker run and Docker Compose examples are included for common deployment scenarios.
+
+## Required configuration
+
+<ParamField query="DATABASE_URL" type="string" required>
+  PostgreSQL connection string for the database Electric should replicate.
+
+  Electric requires Postgres 14 or later with logical replication enabled and
+  a user with the `REPLICATION` role.
+
+  ```
+  DATABASE_URL=postgresql://postgres:password@localhost:5432/mydb
+  ```
+
+  For connections that do not use TLS (common in local or private network
+  setups), append `?sslmode=disable`:
+
+  ```
+  DATABASE_URL=postgresql://postgres:password@localhost:5432/mydb?sslmode=disable
+  ```
+</ParamField>
+
+## Authentication
+
+<ParamField query="ELECTRIC_SECRET" type="string">
+  Secret token clients must pass as the `secret` query parameter on every
+  request to the HTTP API.
+
+  When this variable is set, Electric rejects any request that does not include
+  a matching `secret` value. You should always set this in production and
+  proxy requests server-side so the secret is never visible in client code.
+
+  ```
+  ELECTRIC_SECRET=1U6ItbhoQb4kGUU5wXBLbxvNf
+  ```
+</ParamField>
+
+<ParamField query="ELECTRIC_INSECURE" type="boolean" default="false">
+  Set to `true` to disable the secret requirement entirely.
+
+  This is useful during local development when you do not want to configure
+  authentication. Electric will accept all requests without checking for a
+  secret.
+
+  <Warning>
+    Never set `ELECTRIC_INSECURE=true` in production. Without a secret,
+    anyone who can reach your Electric instance has unrestricted read access to
+    your Postgres data via the HTTP API. Always configure `ELECTRIC_SECRET`
+    for any environment exposed to untrusted networks.
+  </Warning>
+</ParamField>
+
+## Networking
+
+Electric listens on port `3000` by default. You do not need to set anything to use this port — just make sure it is accessible and not already in use. To expose it differently, map the container port in Docker (`-p 8080:3000`) rather than changing Electric's configuration.
+
+## Monitoring
+
+<ParamField query="ELECTRIC_LIVE_DASHBOARD_PORT" type="integer">
+  Port for the optional Phoenix LiveDashboard, which provides real-time
+  monitoring of the Electric process: VM metrics, process information, ETS
+  tables, and more.
+
+  When this variable is not set, the dashboard is not started. To enable it,
+  set it to any available port:
+
+  ```
+  ELECTRIC_LIVE_DASHBOARD_PORT=4000
+  ```
+
+  The dashboard is then available at `http://localhost:4000`.
+
+  <Warning>
+    The LiveDashboard endpoint is completely unauthenticated. Anyone with
+    network access to this port can view internal system state, including
+    process details and memory usage. In production, restrict access to this
+    port using firewall rules, network policies, or a VPN. Never expose it to
+    the public internet.
+  </Warning>
+</ParamField>
+
+## Running Electric
+
+### Docker
+
+The quickest way to run Electric is with Docker. Pass environment variables using `-e` flags:
+
+```bash
+docker run \
+  -e DATABASE_URL=postgresql://postgres:password@host.docker.internal:5432/mydb \
+  -e ELECTRIC_SECRET=your-secret-here \
+  -p 3000:3000 \
+  electricsql/electric:canary
+```
+
+To enable the LiveDashboard alongside the API:
+
+```bash
+docker run \
+  -e DATABASE_URL=postgresql://postgres:password@host.docker.internal:5432/mydb \
+  -e ELECTRIC_SECRET=your-secret-here \
+  -e ELECTRIC_LIVE_DASHBOARD_PORT=4000 \
+  -p 3000:3000 \
+  -p 4000:4000 \
+  electricsql/electric:canary
+```
+
+### Docker Compose
+
+For a local development setup that includes Postgres and Electric together:
+
+```yaml
+name: electric-backend
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: electric
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: password
+    ports:
+      - "54321:5432"
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+
+  electric:
+    image: electricsql/electric:canary
+    environment:
+      DATABASE_URL: postgresql://postgres:password@postgres:5432/electric?sslmode=disable
+      ELECTRIC_INSECURE: "true"
+    ports:
+      - "3000:3000"
+    depends_on:
+      - postgres
+```
+
+<Note>
+  The `wal_level=logical` Postgres setting is required for Electric to consume
+  the logical replication stream. In managed Postgres services (Neon, Supabase,
+  Crunchy Data, etc.) this is usually enabled by default. For self-hosted
+  instances, confirm your `postgresql.conf` includes `wal_level = logical`.
+</Note>
+
+Start the stack:
+
+```bash
+docker compose up
+```
+
+Electric will be available at `http://localhost:3000` and Postgres at `localhost:54321`.
+
+### Production Docker Compose
+
+For production, replace `ELECTRIC_INSECURE` with `ELECTRIC_SECRET` and remove the Postgres service in favour of your managed database:
+
+```yaml
+name: electric-production
+
+services:
+  electric:
+    image: electricsql/electric:canary
+    environment:
+      DATABASE_URL: postgresql://user:password@your-db-host:5432/yourdb
+      ELECTRIC_SECRET: your-production-secret
+    ports:
+      - "3000:3000"
+    restart: unless-stopped
+```
+
+<Warning>
+  In production, Electric's port `3000` should be placed behind a reverse
+  proxy (nginx, Caddy, a load balancer, etc.) that handles TLS termination and,
+  if required, injects the `secret` parameter so clients never see it. See the
+  security guide for recommended proxy patterns.
+</Warning>

@@ -1,0 +1,239 @@
+---
+title: "How to define entities in Electric Agents with defineEntity"
+description: "Reference for defineEntity: creation schemas, inbox schemas, state collections, the handler(ctx, wake) entry point, and agent coordination primitives."
+---
+
+Entities are the fundamental building block of Electric Agents. An entity is a named, durable agent with typed state and a single handler function. Its entire history is stored in an append-only stream, so it survives restarts and can wake on demand — triggered by a message, a schedule, or an observed state change. You define an entity by calling `defineEntity(name, definition)` once at startup; the runtime then calls `handler(ctx, wake)` every time the entity is woken.
+
+## `defineEntity(name, definition)`
+
+Import `defineEntity` from `@electric-ax/agents-runtime` and call it at module level. Each name must be globally unique — the registry throws if you register the same name twice.
+
+```typescript
+import { z } from 'zod'
+import { defineEntity } from '@electric-ax/agents-runtime'
+
+defineEntity(`pr-reviewer`, {
+  description: `Code review agent`,
+
+  creationSchema: z.object({
+    repo: z.string(),
+    prNumber: z.number().int(),
+  }),
+
+  inboxSchemas: {
+    'pr-opened': z.object({
+      diff: z.string(),
+      baseBranch: z.string().optional(),
+    }),
+  },
+
+  state: {
+    reviewStatus: {
+      schema: z.object({
+        key: z.string(),
+        status: z.enum([`pending`, `reviewing`, `done`]),
+      }),
+      type: `review_status`,
+      primaryKey: `key`,
+    },
+  },
+
+  async handler(ctx, wake) {
+    if (ctx.firstWake && !ctx.db.collections.reviewStatus.get(`current`)) {
+      ctx.db.actions.reviewStatus_insert({
+        row: { key: `current`, status: `reviewing` },
+      })
+    }
+
+    if (wake.type === `message_received`) {
+      ctx.useAgent({
+        systemPrompt: `Review pull requests carefully and concisely.`,
+        model: `claude-sonnet-4-5-20250929`,
+        tools: [...ctx.electricTools],
+      })
+      await ctx.agent.run()
+      ctx.db.actions.reviewStatus_update({
+        key: `current`,
+        updater: (draft) => {
+          draft.status = `done`
+        },
+      })
+    }
+  },
+})
+```
+
+## Entity definition fields
+
+### `description`
+
+A plain-text string describing what the entity does. Used by the runtime and UI for display and by Horton when deciding which entity type to spawn.
+
+### `creationSchema`
+
+A [Zod](https://zod.dev) schema that validates the arguments passed when the entity is first spawned. Validated args are available as `ctx.args` inside the handler (immutable, type-safe).
+
+```typescript
+creationSchema: z.object({
+  repo: z.string(),
+  prNumber: z.number().int(),
+})
+```
+
+If omitted, the entity can be spawned without arguments.
+
+### `inboxSchemas`
+
+A map of message type strings to Zod schemas. Each entry describes one kind of message the entity accepts. The runtime validates incoming messages against these schemas before waking the entity.
+
+```typescript
+inboxSchemas: {
+  'pr-opened': z.object({
+    diff: z.string(),
+    baseBranch: z.string().optional(),
+  }),
+}
+```
+
+### `state`
+
+A map of collection names to state definitions. Each entry declares a TanStack DB collection that the runtime materializes from the entity's durable stream on every wake.
+
+```typescript
+state: {
+  reviewStatus: {
+    schema: z.object({
+      key: z.string(),
+      status: z.enum([`pending`, `reviewing`, `done`]),
+    }),
+    type: `review_status`,   // stream event type label
+    primaryKey: `key`,       // unique key field
+  },
+}
+```
+
+Every collection in `state` gets three auto-generated actions on `ctx.db.actions`:
+
+- `<name>_insert({ row })` — append an insert event
+- `<name>_update({ key, updater })` — append an update event (Immer-style draft)
+- `<name>_delete({ key })` — append a delete event
+
+### `handler(ctx, wake)`
+
+The sole entry point for the entity. Called on every wake. See the [HandlerContext](#handlercontext) section for the full `ctx` API.
+
+## HandlerContext
+
+The `ctx` object gives you everything you need to read state, run an LLM, and coordinate with other entities.
+
+| Property / method | Description |
+|---|---|
+| `ctx.firstWake` | `true` only on the very first wake for this entity instance |
+| `ctx.entityUrl` | Full URL identity of the entity (e.g. `/pr-reviewer/pr-42`) |
+| `ctx.entityType` | The entity type name (e.g. `pr-reviewer`) |
+| `ctx.args` | Immutable, validated spawn args (typed from `creationSchema`) |
+| `ctx.db.collections.<name>` | TanStack DB collection for reads |
+| `ctx.db.actions.<name>_{insert,update,delete}` | Write actions for each state collection |
+| `ctx.electricTools` | Built-in runtime tools — pass to `ctx.useAgent()` |
+| `ctx.useAgent(config)` | Configure the LLM agent for this wake |
+| `ctx.agent.run()` | Execute the LLM against the entity's materialized context |
+| `ctx.spawn(type, id, args)` | Spawn a child entity |
+| `ctx.send(url, message, options)` | Send a message to another entity |
+| `ctx.observe(source)` | Observe another entity or a shared state DB |
+| `ctx.mkdb(name, schema)` | Create a new shared state stream |
+
+## Wake types
+
+The `wake` argument tells you why the handler was called. Check `wake.type` to branch logic:
+
+```typescript
+async handler(ctx, wake) {
+  if (ctx.firstWake) {
+    // Initialise state
+  }
+
+  if (wake.type === `message_received`) {
+    // Process the incoming message
+  }
+}
+```
+
+Common wake types: `firstWake`, `message_received`, `runFinished`.
+
+## State collections
+
+Reads go through `ctx.db.collections.<name>` (standard TanStack DB collection API). Writes use the auto-generated actions, which append events to the entity's durable stream:
+
+```typescript
+// Insert
+ctx.db.actions.counts_insert({ row: { key: `main`, value: 0 } })
+
+// Update (Immer-style draft)
+ctx.db.actions.counts_update({
+  key: `main`,
+  updater: (draft) => {
+    draft.value++
+  },
+})
+
+// Delete
+ctx.db.actions.counts_delete({ key: `main` })
+
+// Read
+const row = ctx.db.collections.counts.get(`main`)
+const all = ctx.db.collections.counts.toArray
+```
+
+## Running an LLM agent
+
+Call `ctx.useAgent()` to configure the LLM, then `await ctx.agent.run()` to execute it. The runtime assembles the entity's full context from the materialized timeline and processes the wake's trigger message. If you do not call `useAgent()`, no LLM runs for that wake.
+
+```typescript
+ctx.useAgent({
+  systemPrompt: `You are a helpful assistant.`,
+  model: `claude-sonnet-4-5-20250929`,
+  tools: [...ctx.electricTools, myCustomTool],
+})
+
+await ctx.agent.run()
+```
+
+Pass `ctx.electricTools` to give the agent access to the built-in runtime tools (e.g. reading entity state, sending messages).
+
+## Spawning child entities
+
+Use `ctx.spawn(type, id, args)` to create a child entity. The call returns a handle you can use to send messages and read results.
+
+```typescript
+const child = await ctx.spawn(`researcher`, `r-1`, { topic: `durability` })
+await child.run
+
+child.send(`dig deeper into storage tradeoffs`)
+const text = await child.text()
+```
+
+## Sending messages
+
+Send a typed message to any entity by URL:
+
+```typescript
+ctx.send(`/other-entity/id`, { text: `hello` }, { type: `message` })
+```
+
+## Observing other entities
+
+`ctx.observe` lets you watch another entity's state or a shared state database. You can trigger a wake whenever the observed source changes:
+
+```typescript
+const observed = await ctx.observe(`/researcher/r-2`, {
+  wake: `runFinished`,
+})
+const status = observed.status()
+```
+
+See [Shared state](/agents/shared-state) for the `ctx.observe(db(...))` pattern used for multi-agent coordination.
+
+<Note>
+There is no separate `setup()` or `loader()` phase in the current API. All initialisation logic lives inside `handler(ctx, wake)`, gated on `ctx.firstWake`.
+</Note>

@@ -1,0 +1,282 @@
+---
+title: "Troubleshooting Common Electric Real-Time Sync Problems"
+description: "Diagnose and fix the most common Electric problems: slow shapes in local dev, 409 shape expiry, Postgres logical replication setup, and connection errors."
+---
+
+Electric is straightforward to run once the basics are in place, but a handful of issues come up frequently — especially around Postgres configuration, browser connection limits, and shape lifecycle. This page covers each known problem with a precise diagnosis and a concrete fix. If you run into something not listed here, the [Electric Discord](https://discord.electric-sql.com) is the best place to ask.
+
+<AccordionGroup>
+
+  <Accordion title="Shapes are slow in local development">
+    **Symptom:** Your app subscribes to several shapes simultaneously. Some shapes load slowly or requests appear to queue. The behaviour is specific to your local browser; the same code on Electric Cloud or behind an HTTP/2 proxy is fast.
+
+    **Cause:** HTTP/1.1 limits browsers to **six concurrent connections per origin**. Each Electric shape subscription uses one connection for live long-polling. When you have more than six shapes, requests queue behind each other.
+
+    **Fix — run an HTTP/2 proxy in front of Electric locally:**
+
+    HTTP/2 multiplexes all shape streams over a single TCP connection, eliminating the limit.
+
+    <Tabs>
+      <Tab title="Caddy">
+        Caddy auto-provisions a self-signed certificate and enables HTTP/2 by default:
+
+        ```sh
+        # Install: https://caddyserver.com/docs/install
+        # Save the following as Caddyfile, then run: caddy run
+
+        localhost:443 {
+          reverse_proxy localhost:3000
+        }
+        ```
+
+        Point your app at `https://localhost` instead of `http://localhost:3000`. Accept the self-signed cert warning in your browser, or trust the Caddy root CA.
+      </Tab>
+      <Tab title="Nginx">
+        ```nginx
+        # /etc/nginx/conf.d/electric.conf
+        server {
+            listen 443 ssl http2;
+            server_name localhost;
+
+            ssl_certificate     /path/to/server.crt;
+            ssl_certificate_key /path/to/server.key;
+
+            location / {
+                proxy_pass         http://localhost:3000;
+                proxy_http_version 1.1;
+                proxy_buffering    off;
+                proxy_set_header   Host $host;
+            }
+        }
+        ```
+      </Tab>
+    </Tabs>
+
+    <Tip>
+      Electric Cloud provides HTTP/2 out of the box. If you are building against Electric Cloud in development (pointing `ELECTRIC_URL` at the cloud instance), you do not need a local proxy.
+    </Tip>
+  </Accordion>
+
+  <Accordion title="409 Gone — shape handle expired">
+    **Symptom:** The client receives an HTTP `409 Gone` response from Electric. This can happen after reconnecting after a long absence, or when the Electric process has been restarted with storage wiped.
+
+    **Cause:** Electric tracks shape state using a `handle` (returned in the initial response headers). When the shape log for that handle no longer exists — because the Electric instance was restarted and storage was not persisted, or because the shape was garbage-collected — Electric returns `409 Gone` to tell the client to start over.
+
+    **Fix:** Re-subscribe from `offset=-1` (discard the old handle). The Electric TypeScript client handles this automatically by default: it resets the offset and handle, and replays the shape from scratch.
+
+    If you are using `ShapeStream` directly, handle `409` in `onError`:
+
+    ```typescript
+    import { FetchError, ShapeStream } from "@electric-sql/client"
+
+    const stream = new ShapeStream({
+      url: `/api/todos`,
+      onError: async (error) => {
+        if (error instanceof FetchError && error.status === 409) {
+          // The shape has expired. Reset to offset=-1.
+          // Returning an empty object causes the stream to restart.
+          return {}
+        }
+      },
+    })
+    ```
+
+    <Note>
+      In production, persist Electric's storage volume (or use Electric Cloud) so shape handles survive restarts. The default Docker Compose configuration uses `tmpfs` for fast local iteration, which means handles are lost on every restart.
+    </Note>
+  </Accordion>
+
+  <Accordion title="Postgres logical replication is not enabled">
+    **Symptom:** Electric starts but logs an error such as `wal_level is not logical` or `REPLICATION privilege required`. No data syncs to clients.
+
+    **Cause:** Electric requires Postgres logical replication. You need:
+
+    1. `wal_level = logical` in `postgresql.conf`.
+    2. The database user that Electric connects with must have the `REPLICATION` role.
+    3. Postgres version 14 or higher.
+
+    **Fix:**
+
+    <Steps>
+      <Step title="Check the current wal_level">
+        Connect to Postgres and run:
+
+        ```sql
+        SHOW wal_level;
+        ```
+
+        If the result is `replica` or `minimal`, you need to change it.
+      </Step>
+      <Step title="Set wal_level to logical">
+        Edit `postgresql.conf` (find it with `SHOW config_file;`) and set:
+
+        ```
+        wal_level = logical
+        ```
+
+        Then restart Postgres. A restart is required — this setting cannot be changed at runtime.
+
+        For managed Postgres services (Neon, Supabase, Crunchy Data), enable logical replication in the service's settings dashboard. Most providers expose it as a toggle.
+      </Step>
+      <Step title="Grant the REPLICATION role">
+        The Postgres user in your `DATABASE_URL` must have the replication privilege:
+
+        ```sql
+        ALTER USER your_electric_user REPLICATION;
+        ```
+
+        Or create a dedicated user:
+
+        ```sql
+        CREATE USER electric WITH REPLICATION LOGIN PASSWORD 'your-password';
+        GRANT CONNECT ON DATABASE your_db TO electric;
+        ```
+      </Step>
+      <Step title="Verify the configuration">
+        Restart Electric and check its startup logs for a successful replication slot creation message.
+
+        ```sh
+        docker compose up electric
+        # Look for: "Replication slot created" or "Connected to Postgres"
+        ```
+      </Step>
+    </Steps>
+  </Accordion>
+
+  <Accordion title="Electric cannot connect to Postgres (DATABASE_URL errors)">
+    **Symptom:** Electric fails to start with a database connection error, or logs `connection refused`, `SSL required`, or `authentication failed`.
+
+    **Cause:** The most common causes are a malformed `DATABASE_URL`, missing SSL configuration, or network routing issues between Electric and Postgres.
+
+    **Fix:**
+
+    **Verify the URL format.** Electric expects a standard PostgreSQL URI:
+
+    ```
+    postgresql://username:password@hostname:5432/database?sslmode=disable
+    ```
+
+    | Component | Notes |
+    |---|---|
+    | `username:password` | URL-encode special characters (e.g., `@` → `%40`) |
+    | `hostname` | Use `localhost` for local Postgres, or the service name in Docker Compose (e.g., `postgres`) |
+    | `5432` | Default Postgres port; omit if using the default |
+    | `?sslmode=disable` | Required when connecting to a local Postgres without SSL |
+
+    **For managed Postgres (Neon, Supabase, etc.):** SSL is required. Use:
+
+    ```
+    postgresql://user:pass@host/db?sslmode=require
+    ```
+
+    **In Docker Compose:** Use the service name as the hostname, not `localhost`:
+
+    ```yaml
+    services:
+      electric:
+        image: electricsql/electric:canary
+        environment:
+          DATABASE_URL: postgresql://postgres:password@postgres:5432/electric?sslmode=disable
+        depends_on:
+          - postgres
+
+      postgres:
+        image: postgres:16-alpine
+    ```
+
+    <Warning>
+      `localhost` inside a Docker container refers to the container itself, not the host machine. Use the Docker Compose service name (e.g., `postgres`) or `host.docker.internal` on Docker Desktop.
+    </Warning>
+  </Accordion>
+
+  <Accordion title="Electric starts but no data appears in the client">
+    **Symptom:** Electric is running, the client subscribes to a shape, but `data` is always empty or `isLoading` never resolves to `false`.
+
+    **Cause:** Several things can cause this. Work through the checklist below.
+
+    **Checklist:**
+
+    <Steps>
+      <Step title="Confirm the table exists and has rows">
+        ```sql
+        SELECT COUNT(*) FROM your_table;
+        ```
+        Electric only streams rows that exist at subscription time plus subsequent changes. An empty table produces an empty shape.
+      </Step>
+      <Step title="Check the shape URL">
+        Make a direct curl request to verify Electric responds correctly:
+
+        ```sh
+        curl -i "http://localhost:3000/v1/shape?table=your_table&offset=-1"
+        ```
+
+        A `200 OK` with JSON body confirms Electric is working. A `400` or `500` suggests a misconfiguration.
+      </Step>
+      <Step title="Check for a where clause mismatch">
+        If your proxy injects a `where` clause (e.g., `user_id = $1`), verify the parameter value is correct and the column exists in the table.
+      </Step>
+      <Step title="Check the ELECTRIC_INSECURE / secret config">
+        If `ELECTRIC_SECRET` is set on the Electric process, every shape request must include the matching `secret` query parameter. A missing secret causes a `401` that the client may silently retry.
+
+        For local dev without secrets, set `ELECTRIC_INSECURE=true`.
+      </Step>
+    </Steps>
+  </Accordion>
+
+  <Accordion title="Enabling the Phoenix LiveDashboard for monitoring">
+    **Symptom:** You want to inspect Electric's internal state — process list, ETS tables, VM metrics — but do not know how to access the built-in dashboard.
+
+    **Solution:** Set the `ELECTRIC_LIVE_DASHBOARD_PORT` environment variable. Electric will start a [Phoenix LiveDashboard](https://github.com/phoenixframework/phoenix_live_dashboard) on that port.
+
+    ```sh
+    ELECTRIC_LIVE_DASHBOARD_PORT=4000
+    ```
+
+    The dashboard is then available at `http://localhost:4000`.
+
+    <Warning>
+      The LiveDashboard endpoint is **completely unauthenticated**. Anyone with network access to the port can view internal system state. In production, restrict access to this port using firewall rules or network policies. Never expose it to the public internet.
+    </Warning>
+
+    In Docker Compose, expose the port and pass the env var:
+
+    ```yaml
+    services:
+      electric:
+        image: electricsql/electric:canary
+        environment:
+          DATABASE_URL: postgresql://postgres:password@postgres:5432/electric?sslmode=disable
+          ELECTRIC_INSECURE: true
+          ELECTRIC_LIVE_DASHBOARD_PORT: 4000
+        ports:
+          - "3000:3000"
+          - "4000:4000"   # LiveDashboard — restrict in production
+    ```
+  </Accordion>
+
+  <Accordion title="SSE responses are buffered by the proxy">
+    **Symptom:** When using `live_sse=true`, events arrive in large batches rather than individually, or the connection appears to hang.
+
+    **Cause:** Your reverse proxy is buffering the SSE response body before forwarding it to the client.
+
+    **Fix:** Disable response buffering on the SSE route for your proxy:
+
+    | Proxy | Config |
+    |---|---|
+    | Nginx | `proxy_buffering off;` on the relevant `location` block |
+    | Caddy | `flush_interval -1` in the `reverse_proxy` directive |
+    | Apache | `flushpackets=on` on the `ProxyPass` directive |
+
+    For non-SSE long-polling (`live=true` without `live_sse`), buffering is less of a concern because the response is only sent once the server has data.
+  </Accordion>
+
+</AccordionGroup>
+
+## Getting more help
+
+If none of the above resolves your issue:
+
+- **Check Electric logs** — Electric logs connection and replication events at startup. Run with `MIX_LOG_LEVEL=debug` for verbose output.
+- **Inspect the HTTP request** — Use browser DevTools or `curl -v` to check what Electric actually returns.
+- **Ask on Discord** — The [Electric Discord](https://discord.electric-sql.com) has an active community and the core team responds quickly.
+- **File an issue** — For bugs, open an issue on the [Electric GitHub repository](https://github.com/electric-sql/electric).

@@ -1,0 +1,379 @@
+---
+title: "TanStack DB with Electric for optimistic live queries"
+description: "Pair Electric's Postgres sync with TanStack DB for optimistic mutations, sub-millisecond live queries, and cross-collection joins in any framework."
+---
+
+TanStack DB is an embedded client database that sits between your Electric sync stream and your React (or Angular, Solid, Svelte, Vue) components. It gives you live queries powered by differential dataflow, transactional optimistic mutations, and cross-collection joins — all updating in sub-millisecond time. The `electricCollectionOptions` adapter wires a TanStack DB collection directly to an Electric shape so that rows stream in from Postgres and UI changes go out through your API. This page covers the full setup: the Electric proxy pattern, collection configuration, the write-path contract, live queries, and how to migrate from TanStack Query.
+
+<Note>
+TanStack DB collections replace the lower-level `useShape` hook for most application code. If you only need to read a shape in a single component without mutations, `useShape` from `@electric-sql/react` is simpler. For anything with writes, use TanStack DB.
+</Note>
+
+## Quick start
+
+Scaffold a new project from the official starter template:
+
+```sh
+npx gitpick electric-sql/electric/tree/main/examples/tanstack-db-web-starter my-tanstack-db-project
+cd my-tanstack-db-project
+cp .env.example .env
+pnpm install
+pnpm backend:up
+pnpm migrate
+pnpm dev
+```
+
+## Security: always proxy Electric
+
+Electric's HTTP API is public by default. You must never call it directly from a browser or mobile app. Instead, expose a server-side proxy that:
+
+1. Validates the user session.
+2. Injects `source_id` and `SOURCE_SECRET` (never sent to the client).
+3. Sets the `table` and any tenant-scoping `where` clause.
+4. Forwards only the Electric protocol query parameters.
+
+<Warning>
+Never expose `SOURCE_SECRET` to the browser. Define shapes (table, WHERE clause) on the server, not in client code.
+</Warning>
+
+### TanStack Start proxy example
+
+```ts
+// app/routes/api/todos.ts
+import { createServerFileRoute } from '@tanstack/react-start/server'
+import { ELECTRIC_PROTOCOL_QUERY_PARAMS } from '@electric-sql/client'
+
+const ELECTRIC_URL = 'https://api.electric-sql.cloud/v1/shape'
+
+const serve = async ({ request }: { request: Request }) => {
+  const url = new URL(request.url)
+  const origin = new URL(ELECTRIC_URL)
+
+  // Forward only Electric protocol params (offset, handle, live, etc.)
+  url.searchParams.forEach((v, k) => {
+    if (ELECTRIC_PROTOCOL_QUERY_PARAMS.includes(k))
+      origin.searchParams.set(k, v)
+  })
+
+  // Server decides the shape — clients cannot override these
+  origin.searchParams.set('table', 'todos')
+  // Tenant isolation example:
+  // origin.searchParams.set('where', `user_id = '${session.user.id}'`)
+  origin.searchParams.set('source_id', process.env.SOURCE_ID!)
+  origin.searchParams.set('secret', process.env.SOURCE_SECRET!)
+
+  const res = await fetch(origin)
+  const headers = new Headers(res.headers)
+  headers.delete('content-encoding')
+  headers.delete('content-length')
+  return new Response(res.body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers,
+  })
+}
+
+export const ServerRoute = createServerFileRoute('/api/todos').methods({
+  GET: serve,
+})
+```
+
+## Setting up a collection
+
+Install the required packages:
+
+<CodeGroup>
+
+```bash npm
+npm install @tanstack/react-db @tanstack/electric-db-collection
+```
+
+```bash pnpm
+pnpm add @tanstack/react-db @tanstack/electric-db-collection
+```
+
+</CodeGroup>
+
+Define a collection with `createCollection` and `electricCollectionOptions`:
+
+```ts
+// src/lib/collections.ts
+import { createCollection } from '@tanstack/react-db'
+import { electricCollectionOptions } from '@tanstack/electric-db-collection'
+import { todoSchema } from './schema'
+
+export const todoCollection = createCollection(
+  electricCollectionOptions({
+    id: 'todos',
+    schema: todoSchema,
+    getKey: (row) => row.id,
+    shapeOptions: { url: '/api/todos' },
+    onInsert: async ({ transaction }) => {
+      const newTodo = transaction.mutations[0].modified
+      const { txid } = await api.todos.create(newTodo)
+      return { txid }
+    },
+    onUpdate: async ({ transaction }) => {
+      const updated = transaction.mutations[0].modified
+      const { txid } = await api.todos.update(updated)
+      return { txid }
+    },
+    onDelete: async ({ transaction }) => {
+      const deleted = transaction.mutations[0].original
+      const { txid } = await api.todos.delete(deleted.id)
+      return { txid }
+    },
+  })
+)
+```
+
+**Shape constraints:**
+- Shapes are single-table only. Use optional `where` and `columns` filters.
+- If you use `columns`, always include the primary key column.
+- Shapes are immutable per subscription. To change the shape (e.g. different `where`), use a factory function to create a new collection.
+
+## The write-path contract
+
+TanStack DB uses a txid handshake to eliminate UI flicker when optimistic state transitions to synced state.
+
+<Steps>
+  <Step title="UI mutates the collection">
+    The collection applies the change optimistically — the UI updates instantly.
+  </Step>
+  <Step title="Collection calls your API handler">
+    `onInsert`, `onUpdate`, or `onDelete` fires. Your handler calls your backend API.
+  </Step>
+  <Step title="Backend writes to Postgres and returns the txid">
+    After committing the transaction, return the Postgres transaction ID:
+
+    ```sql
+    SELECT pg_current_xact_id()::xid::text AS txid
+    ```
+
+    Return it as an integer (or string that parses to one) in the API response.
+  </Step>
+  <Step title="Collection awaits the txid on the Electric stream">
+    TanStack DB watches the incoming Electric stream for the txid. Once the confirmed row arrives, the optimistic state is dropped and replaced with the real row.
+  </Step>
+</Steps>
+
+## Optimistic mutations
+
+### Direct mutations
+
+Call collection methods directly — no `await`, no loading state:
+
+```tsx
+function TodoActions({ todo }: { todo: Todo }) {
+  const handleAdd = () => {
+    todoCollection.insert({
+      id: crypto.randomUUID(),
+      text: 'New todo',
+      completed: false,
+      createdAt: Date.now(),
+    })
+  }
+
+  const handleToggle = () => {
+    todoCollection.update(todo.id, (draft) => {
+      draft.completed = !draft.completed
+    })
+  }
+
+  const handleDelete = () => todoCollection.delete(todo.id)
+
+  return (
+    <>
+      <button onClick={handleAdd}>Add</button>
+      <button onClick={handleToggle}>Toggle</button>
+      <button onClick={handleDelete}>Delete</button>
+    </>
+  )
+}
+```
+
+### Custom optimistic actions spanning multiple collections
+
+Use `createOptimisticAction` when a single user action must touch multiple collections atomically:
+
+```tsx
+import { createOptimisticAction } from '@tanstack/react-db'
+
+const bootstrapTodoListAction = createOptimisticAction<string>({
+  onMutate: (listId, itemText) => {
+    listCollection.insert({ id: listId })
+    todoCollection.insert({ id: crypto.randomUUID(), text: itemText, listId })
+  },
+  mutationFn: async (listId, itemText) => {
+    const { txid } = await api.todos.bootstrapTodoList({ listId, itemText })
+    await Promise.all([
+      listCollection.utils.awaitTxId(txid),
+      todoCollection.utils.awaitTxId(txid),
+    ])
+  },
+})
+```
+
+## Live queries
+
+`useLiveQuery` runs SQL-like queries against your collections using differential dataflow. Query results update incrementally — only changed rows are recomputed, not the entire result set.
+
+### Basic query with filter and sort
+
+```tsx
+import { useLiveQuery, eq } from '@tanstack/react-db'
+
+export function TodoList() {
+  const { data: todos } = useLiveQuery((q) =>
+    q
+      .from({ todo: todoCollection })
+      .where(({ todo }) => eq(todo.completed, false))
+      .orderBy(({ todo }) => todo.created_at, 'desc')
+      .limit(50)
+  )
+
+  return (
+    <ul>
+      {todos.map((todo) => (
+        <li key={todo.id}>{todo.text}</li>
+      ))}
+    </ul>
+  )
+}
+```
+
+### Reactive dependencies
+
+Pass a dependency array as the second argument. The query re-runs when any dependency changes:
+
+```tsx
+const [direction, setDirection] = useState<'asc' | 'desc'>('desc')
+
+const { data } = useLiveQuery(
+  (q) =>
+    q
+      .from({ todo: todoCollection })
+      .orderBy(({ todo }) => todo.createdAt, direction)
+      .limit(50),
+  [direction]
+)
+```
+
+### Cross-collection joins
+
+```tsx
+const { data: todos } = useLiveQuery((q) =>
+  q
+    .from({ todo: todoCollection })
+    .join({ user: userCollection }, ({ todo, user }) => eq(todo.user_id, user.id))
+    .where(({ user }) => eq(user.active, true))
+    .select(({ todo, user }) => ({
+      id: todo.id,
+      text: todo.text,
+      userName: user.name,
+    }))
+)
+```
+
+### Aggregations
+
+```tsx
+const { data: counts } = useLiveQuery((q) =>
+  q
+    .from({ todo: todoCollection })
+    .groupBy(({ todo }) => todo.listId)
+    .select(({ todo }) => ({
+      listId: todo.listId,
+      totalTodos: count(todo.id),
+    }))
+)
+```
+
+## Custom type parsing
+
+Electric sends all column values as strings. Use the `parser` option in `shapeOptions` to convert Postgres types to JavaScript values:
+
+```ts
+shapeOptions: {
+  url: '/api/todos',
+  parser: {
+    timestamptz: (date: string) => new Date(date),
+  },
+}
+```
+
+## Framework support
+
+TanStack DB has first-class bindings for all major frameworks:
+
+<CodeGroup>
+
+```bash npm
+npm install @tanstack/react-db
+```
+
+```bash npm (Angular)
+npm install @tanstack/angular-db
+```
+
+```bash npm (Solid)
+npm install @tanstack/solid-db
+```
+
+```bash npm (Svelte)
+npm install @tanstack/svelte-db
+```
+
+```bash npm (Vue)
+npm install @tanstack/vue-db
+```
+
+</CodeGroup>
+
+The `useLiveQuery` API is identical across all bindings:
+
+```ts
+import { useLiveQuery } from '@tanstack/react-db'   // or angular-db, solid-db, etc.
+
+const { data, isLoading } = useLiveQuery((q) =>
+  q.from({ todos: todoCollection })
+)
+```
+
+**React Native:** requires `react-native-random-uuid` imported in your app entry point.
+
+## Migrating from TanStack Query
+
+<Steps>
+  <Step title="Wrap existing useQuery calls in a Query Collection">
+    Use `queryCollectionOptions` to create a collection that fetches from your existing API. No component changes required.
+  </Step>
+  <Step title="Replace selectors with live queries">
+    Swap `select` functions in `useQuery` for `useLiveQuery` calls against the collection.
+  </Step>
+  <Step title="Port mutations to collection handlers">
+    Move `useMutation` logic into `onInsert`, `onUpdate`, and `onDelete` on the collection.
+  </Step>
+  <Step title="Switch to Electric Collection">
+    Replace `queryCollectionOptions` with `electricCollectionOptions`. Components stay exactly the same — only the data source changes.
+  </Step>
+</Steps>
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| UI flickers when optimistic state resolves | Missing txid handshake | Ensure `onInsert`/`onUpdate`/`onDelete` return `{ txid }` |
+| Shapes are slow in local dev | HTTP/1.1 6-connection limit | Use an HTTP/2 proxy (Caddy or nginx) in front of Electric |
+| Shape data stops updating | Aborted `AbortSignal` in options | Check that you're not accidentally aborting the stream |
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="React useShape hook" icon="atom" href="/integrations/react">
+    Lower-level hook for reading a shape in a single component.
+  </Card>
+  <Card title="Framework integrations" icon="code" href="/integrations/frameworks">
+    Proxy patterns for Next.js, SvelteKit, TanStack Start, and more.
+  </Card>
+</CardGroup>

@@ -1,0 +1,390 @@
+---
+title: "ShapeStream and Shape: TypeScript client class reference"
+description: "API reference for ShapeStream (low-level streaming) and Shape (materialized view): constructor options, methods, stream states, parser, and column mapper."
+---
+
+The `ShapeStream` and `Shape` classes are the two primary building blocks of the `@electric-sql/client` package. `ShapeStream` is the low-level streaming client that reads the Electric HTTP shape log and delivers batches of messages to subscribers. `Shape` wraps a `ShapeStream` and maintains a fully materialized in-memory view, notifying subscribers only when a consistent up-to-date snapshot is available. This page documents both classes, their options, states, and the parser and column-mapper hooks.
+
+## `ShapeStream<T>`
+
+`ShapeStream` reads updates from Electric using HTTP long polling or Server-Sent Events (SSE). It tracks the current offset, handles reconnections with exponential backoff, and notifies subscribers when new message batches arrive.
+
+```typescript
+import { ShapeStream } from '@electric-sql/client'
+
+const stream = new ShapeStream<{ id: string; title: string; done: boolean }>({
+  url: 'http://localhost:3000/v1/shape',
+  params: { table: 'todos' },
+  subscribe: true,
+})
+```
+
+### Constructor
+
+```typescript
+new ShapeStream<T extends Row<unknown> = Row>(options: ShapeStreamOptions<GetExtensions<T>>)
+```
+
+### `ShapeStreamOptions`
+
+<ParamField path="url" type="string" required>
+  Full URL of the shape endpoint. This can be the Electric server directly or a proxy. Example: `http://localhost:3000/v1/shape`.
+</ParamField>
+
+<ParamField path="params" type="ExternalParamsRecord">
+  Additional request parameters merged with Electric's standard parameters.
+
+  <Expandable title="PostgreSQL-specific fields">
+    <ParamField path="params.table" type="string">
+      Root table for the shape. Not required if you set it in your proxy.
+    </ParamField>
+    <ParamField path="params.where" type="string">
+      SQL WHERE clause to filter rows. Example: `"status = 'active'"`.
+    </ParamField>
+    <ParamField path="params.params" type="Record<`${number}`, string> | string[]">
+      Positional parameter values substituted for `$1`, `$2`, etc. in the WHERE clause.
+    </ParamField>
+    <ParamField path="params.columns" type="(keyof T)[]">
+      Columns to include. Must include primary keys. Defaults to all columns.
+    </ParamField>
+    <ParamField path="params.replica" type='"default" | "full"'>
+      When `"full"`, Electric sends the entire row on updates (including unchanged columns) and populates `old_value`. Defaults to `"default"` (changed columns only).
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField path="headers" type="ExternalHeadersRecord">
+  HTTP headers attached to every request. Values can be strings or functions (sync or async) that return strings — useful for dynamic auth tokens.
+
+  ```typescript
+  headers: {
+    Authorization: async () => `Bearer ${await getToken()}`,
+  }
+  ```
+</ParamField>
+
+<ParamField path="offset" type="Offset">
+  Shape log offset to resume from. Typically omitted — the stream manages this internally. Pass a saved offset when resuming a local cache.
+</ParamField>
+
+<ParamField path="handle" type="string">
+  Shape handle to resume from. Used together with `offset` when resuming a local cache.
+</ParamField>
+
+<ParamField path="subscribe" type="boolean" default="true">
+  When `true`, the stream keeps polling for live updates after the initial sync. Set to `false` to perform a one-shot sync and stop.
+</ParamField>
+
+<ParamField path="log" type='"full" | "changes_only"' default='"full"'>
+  Initial data loading mode. `"full"` (default) materializes the complete current state. `"changes_only"` delivers only incremental changes from the starting offset.
+</ParamField>
+
+<ParamField path="liveSse" type="boolean">
+  Use Server-Sent Events (SSE) for live updates instead of long polling.
+</ParamField>
+
+<ParamField path="signal" type="AbortSignal">
+  Abort signal that stops the stream when triggered.
+
+  ```typescript
+  const controller = new AbortController()
+  const stream = new ShapeStream({ url: '...', signal: controller.signal })
+  // later:
+  controller.abort()
+  ```
+</ParamField>
+
+<ParamField path="fetchClient" type="typeof fetch">
+  Custom fetch implementation. Useful for testing (pass `vi.fn()`) or environments that need a custom HTTP client.
+</ParamField>
+
+<ParamField path="parser" type="Parser<T>">
+  Custom type parsers keyed by Postgres type name. Applied after the default string parsing.
+
+  ```typescript
+  parser: {
+    timestamptz: (value: string) => new Date(value),
+    int4: (value: string) => parseInt(value, 10),
+  }
+  ```
+</ParamField>
+
+<ParamField path="columnMapper" type="ColumnMapper">
+  Bidirectional column name mapper. Decodes column names in results (database → app) and encodes column names in WHERE clauses (app → database).
+
+  ```typescript
+  import { snakeCamelMapper } from '@electric-sql/client'
+  columnMapper: snakeCamelMapper()
+  ```
+</ParamField>
+
+<ParamField path="transformer" type="TransformFunction<T>">
+  Function applied to each row after parsing and column mapping. Use for value-level transforms such as decryption. If both `columnMapper` and `transformer` are provided, `columnMapper.decode` runs first, then `transformer`.
+</ParamField>
+
+<ParamField path="backoffOptions" type="BackoffOptions">
+  Override the default exponential backoff settings.
+
+  <Expandable title="BackoffOptions fields">
+    <ParamField path="backoffOptions.initialDelay" type="number" default="1000">
+      Initial retry delay in milliseconds.
+    </ParamField>
+    <ParamField path="backoffOptions.maxDelay" type="number" default="32000">
+      Maximum retry delay in milliseconds.
+    </ParamField>
+    <ParamField path="backoffOptions.multiplier" type="number" default="2">
+      Delay multiplier applied after each failed attempt.
+    </ParamField>
+    <ParamField path="backoffOptions.maxRetries" type="number" default="Infinity">
+      Maximum number of retry attempts.
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField path="onError" type="(error: Error) => void | RetryOpts | Promise<void | RetryOpts>">
+  Error handler invoked after automatic retries are exhausted or for non-retryable errors (e.g., 4xx). Return an object to retry, or return `void`/`undefined` to stop the stream permanently.
+
+  ```typescript
+  onError: async (error) => {
+    if (error instanceof FetchError && error.status === 401) {
+      const token = await refreshAuthToken()
+      return { headers: { Authorization: `Bearer ${token}` } }
+    }
+    return {} // retry with same params
+  }
+  ```
+</ParamField>
+
+<ParamField path="subsetMethod" type='"GET" | "POST"' default='"GET"'>
+  HTTP method for `requestSnapshot` calls. Use `"POST"` to avoid HTTP 414 URL-too-long errors when passing many parameters.
+</ParamField>
+
+### Methods
+
+#### `subscribe(onMessages, onError?)`
+
+Registers a callback that receives batches of `Message<T>[]`. Returns an unsubscribe function.
+
+```typescript
+const unsubscribe = stream.subscribe(
+  (messages) => console.log(messages),
+  (error) => console.error(error),
+)
+// later:
+unsubscribe()
+```
+
+#### `unsubscribeAll()`
+
+Removes all registered subscribers.
+
+#### `isUpToDate`
+
+`boolean` — `true` when the stream has caught up to the latest data from Electric and is waiting for new changes.
+
+#### `lastOffset`
+
+`Offset` — the current offset in the shape log.
+
+#### `isLoading()`
+
+`boolean` — `true` during the initial fetch before any data has been received.
+
+#### `lastSyncedAt()`
+
+`number | undefined` — Unix timestamp (ms) of the last successful sync. `undefined` while loading.
+
+#### `lastSynced()`
+
+`number` — milliseconds since the last sync. `Infinity` if no sync has occurred yet.
+
+#### `isConnected()`
+
+`boolean` — `true` while the stream is actively connected to the Electric sync service.
+
+#### `forceDisconnectAndRefresh()`
+
+`Promise<void>` — aborts the current request and restarts the stream. Useful after a configuration change.
+
+#### `requestSnapshot(params)`
+
+`Promise<{ metadata: SnapshotMetadata; data: Array<Message<T>> }>` — fetches a point-in-time snapshot for a subset of the shape matching the given `SubsetParams`. Only available when `log` mode is `"changes_only"`.
+
+## Stream states
+
+`ShapeStream` manages an internal state machine with seven states. Understanding these states helps when building error handlers and monitoring.
+
+| State | Kind | Description |
+|---|---|---|
+| `InitialState` | `initial` | No data yet; waiting for first response |
+| `SyncingState` | `syncing` | Received first response; catching up to current data |
+| `StaleRetryState` | `stale-retry` | Response was stale (CDN/proxy issue); retrying with cache buster |
+| `LiveState` | `live` | Up-to-date; streaming new changes via long poll or SSE |
+| `ReplayingState` | `replaying` | Re-fetching from cache after a tab/process resume |
+| `PausedState` | `paused` | Stream suspended; wraps the previous state |
+| `ErrorState` | `error` | Unrecoverable error; wraps the previous state |
+
+State transitions follow a deterministic state machine. The `initial → syncing → live` path is the normal flow. Any state can transition to `paused` (and back) or to `error`.
+
+<Note>
+  The stream transitions automatically through these states; you do not manage them directly. Use `isUpToDate`, `isLoading()`, and `isConnected()` to observe current status.
+</Note>
+
+---
+
+## `Shape<T>`
+
+`Shape` wraps a `ShapeStream` and materializes the shape as an in-memory `Map<string, T>` keyed by row key. Subscribers are notified only when the shape transitions to a consistent up-to-date state — never on partial batches.
+
+```typescript
+import { Shape, ShapeStream } from '@electric-sql/client'
+
+const stream = new ShapeStream<{ id: string; text: string }>({
+  url: 'http://localhost:3000/v1/shape',
+  params: { table: 'todos' },
+})
+const shape = new Shape(stream)
+```
+
+### Constructor
+
+```typescript
+new Shape<T extends Row<unknown> = Row>(stream: ShapeStreamInterface<T>)
+```
+
+### Properties
+
+#### `stream`
+
+`ShapeStreamInterface<T>` — the underlying stream. Read-only.
+
+#### `value`
+
+`Promise<ShapeData<T>>` — resolves to the current `Map<string, T>` once the shape is up to date. Re-resolves after each subsequent up-to-date transition.
+
+#### `rows`
+
+`Promise<T[]>` — resolves to an array of all current rows once up to date.
+
+```typescript
+const rows = await shape.rows
+```
+
+#### `currentValue`
+
+`ShapeData<T>` (a `Map<string, T>`) — the current materialized data, read synchronously. May be incomplete if the shape has not yet reached an up-to-date state.
+
+#### `currentRows`
+
+`T[]` — the current rows as an array, read synchronously.
+
+#### `isUpToDate`
+
+`boolean` — `true` when the shape is fully synchronized.
+
+#### `error`
+
+`FetchError | false` — the most recent fetch error, or `false` if none.
+
+#### `mode`
+
+`LogMode` — the log mode of the underlying stream (`"full"` or `"changes_only"`).
+
+### Methods
+
+#### `subscribe(callback)`
+
+Registers a callback that fires whenever the shape updates and becomes up-to-date. Returns an unsubscribe function.
+
+```typescript
+const unsubscribe = shape.subscribe(({ value, rows }) => {
+  console.log(`${rows.length} rows`)
+})
+```
+
+The callback receives `{ value: ShapeData<T>, rows: T[] }`.
+
+#### `unsubscribeAll()`
+
+Removes all registered subscribers.
+
+#### `isLoading()`
+
+`boolean` — delegates to the underlying stream's `isLoading()`.
+
+#### `lastSyncedAt()`
+
+`number | undefined` — Unix timestamp (ms) of the last successful sync.
+
+#### `lastSynced()`
+
+`number` — milliseconds since last sync.
+
+#### `isConnected()`
+
+`boolean` — whether the underlying stream is currently connected.
+
+#### `requestSnapshot(params)`
+
+`Promise<void>` — requests a subset snapshot from the underlying stream and tracks the request for re-execution after a shape rotation. Only available when `log` mode is `"changes_only"`.
+
+### Notification semantics
+
+- **N1 — no notify before first up-to-date:** change messages that arrive while the shape is syncing are applied to internal state but do not trigger subscriber callbacks. The first notification fires when the shape transitions to `up-to-date`.
+- **N2 — notify on change while up-to-date:** once up to date, any change message triggers a notification, and the status transitions back to `syncing` until the next up-to-date message.
+- A `must-refetch` control message clears internal data and re-engages N1, so subscribers never observe an empty intermediate state during a shape rotation.
+
+---
+
+## The `parser` option
+
+The `parser` option lets you convert Postgres column values from their wire format (always a string) to any JavaScript type. Keys are Postgres type names.
+
+```typescript
+const stream = new ShapeStream({
+  url: 'http://localhost:3000/v1/shape',
+  params: { table: 'events' },
+  parser: {
+    timestamptz: (value: string) => new Date(value),
+    int4: (value: string) => parseInt(value, 10),
+    bool: (value: string) => value === 'true',
+    jsonb: (value: string) => JSON.parse(value),
+  },
+})
+```
+
+<Tip>
+  When using custom parsers you can reflect the output types in the generic parameter `T` so that `Shape<T>` and subscriber callbacks are fully typed.
+</Tip>
+
+---
+
+## Column mapper integration
+
+The `columnMapper` option is the recommended way to rename columns between database format and application format. It is bidirectional: it renames columns in results and re-encodes column names in WHERE clauses automatically.
+
+```typescript
+import { ShapeStream, snakeCamelMapper, createColumnMapper } from '@electric-sql/client'
+
+// Automatic snake_case → camelCase
+const stream = new ShapeStream({
+  url: 'http://localhost:3000/v1/shape',
+  params: { table: 'todos' },
+  columnMapper: snakeCamelMapper(),
+})
+
+// Explicit mapping
+const stream2 = new ShapeStream({
+  url: 'http://localhost:3000/v1/shape',
+  params: {
+    table: 'todos',
+    where: 'userId = $1',
+    params: { '1': 'abc' },
+  },
+  columnMapper: createColumnMapper({ user_id: 'userId', created_at: 'createdAt' }),
+})
+```
+
+<Note>
+  The `columnMapper` only transforms column **names**, not column values. Use `parser` to transform values (e.g., strings to `Date` objects).
+</Note>

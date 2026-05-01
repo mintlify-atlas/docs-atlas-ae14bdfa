@@ -1,0 +1,137 @@
+---
+title: "Caching and CDN Delivery for Electric Shape Requests"
+description: "Electric's append-only shape log produces correct Cache-Control headers, enabling global CDN caching, HTTP/2 multiplexing, and scalable edge delivery."
+---
+
+Electric's HTTP API is designed from the ground up to work with CDNs and HTTP caches. The shape log is append-only and immutable for a given offset, which means every response Electric produces — except live long-polling requests — can be cached at the CDN edge and served to millions of clients without each request reaching your Electric instance. This page explains how caching works, how to configure your CDN and local development environment, and what Electric Cloud provides out of the box.
+
+## Why Electric's responses are cacheable
+
+Each shape in Electric has a log of changes identified by monotonically increasing offsets. When a client requests `GET /v1/shape?table=todos&offset=-1`, Electric returns the full initial snapshot for that shape. When a client requests `GET /v1/shape?table=todos&handle=<handle>&offset=<n>`, it gets only the changes after offset `n`.
+
+Because the shape log is **append-only**, the data at any given `(handle, offset)` pair **never changes**. A response for `offset=26800584_4` will always contain exactly the same bytes, regardless of when it is fetched. This makes the responses safe to cache at CDN edges.
+
+Electric sets `Cache-Control` headers accordingly:
+
+- **Initial snapshots** (`offset=-1` and subsequent catch-up messages): highly cacheable, long max-age.
+- **Live requests** (`live=true`): not cached. The long-polling connection is held open by Electric, waiting for new data. CDNs that do not support streaming will time these out, so serve live requests from a non-CDN path or use a CDN that supports streaming.
+
+<Note>
+  When the proxy pattern is in use (client → your proxy → Electric), the proxy must forward Electric's `Cache-Control` and `ETag` headers to the client unchanged, or CDN caching will not work correctly.
+</Note>
+
+## Caching with a CDN
+
+Any CDN that respects standard HTTP cache headers works. Cloudflare and Fastly are common choices.
+
+<Tabs>
+  <Tab title="Cloudflare">
+    Cloudflare respects `Cache-Control: public, max-age=<n>` by default. Deploy Electric behind Cloudflare and shape snapshot requests will be served from Cloudflare edge nodes worldwide.
+
+    For live requests (`live=true`), Cloudflare does not buffer long-poll responses, so they pass through to Electric directly — which is the correct behaviour.
+
+    If you are using the gatekeeper auth pattern with a shape-scoped JWT, set a `Vary: Authorization` header in your proxy so Cloudflare caches separate responses per token.
+  </Tab>
+  <Tab title="Fastly">
+    Fastly's VCL-based caching fully supports Electric's cache headers. Configure your Fastly service to pass `offset` and `handle` as cache keys alongside `table` and `where`.
+
+    For SSE live requests (`live=true&live_sse=true`), disable response buffering in your Fastly service configuration.
+  </Tab>
+  <Tab title="Self-hosted (Nginx / Caddy)">
+    For a self-hosted CDN or reverse proxy in front of Electric, ensure:
+
+    - Nginx: `proxy_buffering off;` for live SSE routes; caching enabled for snapshot routes.
+    - Caddy: `flush_interval -1` to disable buffering on SSE routes.
+
+    Apache: `flushpackets=on` on the `ProxyPass` directive.
+  </Tab>
+</Tabs>
+
+## Live mode and long-polling
+
+When the client is up to date with the shape log, it switches to **live mode** by adding `live=true` to the request. Electric holds the connection open, waiting for new rows to arrive. This is a long-polling strategy:
+
+- Live requests have a short or zero cache TTL — they must always reach Electric.
+- Live requests are not multiplexed into a single WebSocket; each shape subscription holds its own connection (HTTP/1.1) or stream (HTTP/2).
+- Electric also supports Server-Sent Events via `live=true&live_sse=true` for environments that prefer a persistent push connection.
+
+The initial snapshot — everything up to the first `up-to-date` message — is highly cacheable. Only the live tail of each shape subscription touches Electric per-client.
+
+## HTTP/2 multiplexing
+
+Modern browsers limit HTTP/1.1 to **six concurrent connections per origin**. If your app subscribes to many shapes simultaneously (for example, one per list in a kanban board), each shape's live-polling request occupies one of those six slots. Under HTTP/1.1 you quickly hit the limit and requests queue.
+
+HTTP/2 eliminates this problem by multiplexing many concurrent streams over a single TCP connection. All your shape subscriptions share one connection to the Electric origin, regardless of count.
+
+<Tip>
+  In local development, run Electric behind a Caddy or Nginx HTTP/2 reverse proxy to avoid the 6-connection browser limit when working with multiple simultaneous shapes.
+
+  ```sh
+  # Minimal Caddy config for local HTTP/2 proxy
+  # Save as Caddyfile, then: caddy run
+  localhost:443 {
+    reverse_proxy localhost:3000
+  }
+  ```
+
+  Electric Cloud provides HTTP/2 out of the box.
+</Tip>
+
+### Local dev Nginx HTTP/2 proxy
+
+If you prefer Nginx, the integration tests in the Electric repository use an Nginx container as an HTTP/2 frontend:
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name localhost;
+
+    ssl_certificate     /etc/nginx/ssl/server.crt;
+    ssl_certificate_key /etc/nginx/ssl/server.key;
+
+    location / {
+        proxy_pass http://electric:3000;
+        proxy_http_version 1.1;
+        proxy_buffering off;
+        proxy_set_header Host $host;
+    }
+}
+```
+
+The six-connection limit only applies to HTTP/1.1 connections to a single origin. If you are already using a proxy in front of Electric (for auth), add HTTP/2 to that proxy rather than running a second one.
+
+## SSE configuration for proxies
+
+When using SSE (`live_sse=true`), your proxy must disable response buffering so events are delivered immediately:
+
+| Proxy | Config |
+|---|---|
+| Nginx | `proxy_buffering off;` |
+| Caddy | `flush_interval -1` |
+| Apache | `flushpackets=on` on `ProxyPass` |
+
+## Electric Cloud
+
+[Electric Cloud](https://electric-sql.com/product/cloud) is a managed Electric deployment that provides:
+
+- **Global CDN delivery** out of the box — shape snapshots are served from edge nodes close to your users.
+- **HTTP/2** by default — no proxy setup required.
+- **Automatic cache invalidation** — when the shape log advances, Electric Cloud handles cache headers correctly so stale snapshots are never served past their validity window.
+
+To deploy to Electric Cloud:
+
+```sh
+npx @electric-sql/start my-app
+pnpm claim && pnpm deploy
+```
+
+Self-hosted deployments need to add their own CDN or reverse-proxy layer to achieve the same distribution.
+
+## Caching summary
+
+| Request type | Cacheable? | Notes |
+|---|---|---|
+| Initial snapshot (`offset=-1`) | Yes | Long max-age; same bytes for same shape definition |
+| Catch-up messages (`offset=<n>`) | Yes | Immutable for a given `(handle, offset)` |
+| Live long-polling (`live=true`) | No | Held open by Electric; must reach Electric |
+| Live SSE (`live_sse=true`) | No | Persistent push; requires proxy buffering disabled |

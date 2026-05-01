@@ -1,126 +1,107 @@
 {
   "$schema": "https://mintlify.com/docs.json",
-  "theme": "mint",
-  "name": "Mintlify Starter Kit",
+  "name": "Electric",
+  "theme": "luma",
   "colors": {
-    "primary": "#16A34A",
-    "light": "#07C983",
-    "dark": "#15803D"
+    "primary": "#f4f4f4",
+    "light": "#74fcfc",
+    "dark": "#d3bcfc"
   },
-  "favicon": "/favicon.svg",
+  "favicon": "https://media.brand.dev/3a66cd86-b9c3-4595-adc3-a7529c6a2e44.png",
+  "logo": {
+    "light": "https://media.brand.dev/a00e26a1-86bf-40ee-b034-83b884412fbf.svg",
+    "dark": "https://media.brand.dev/a00e26a1-86bf-40ee-b034-83b884412fbf.svg"
+  },
+  "navbar": {
+    "primary": {
+      "type": "github",
+      "href": "https://github.com/electric-sql/electric"
+    }
+  },
+  "footer": {
+    "socials": {
+      "github": "https://github.com/electric-sql/electric"
+    }
+  },
   "navigation": {
     "tabs": [
       {
-        "tab": "Guides",
+        "tab": "Documentation",
         "groups": [
           {
-            "group": "Getting started",
+            "group": "Get Started",
             "pages": [
-              "index",
+              "introduction",
               "quickstart",
-              "development"
+              "deployment"
             ]
           },
           {
-            "group": "Customization",
+            "group": "Core Concepts",
             "pages": [
-              "essentials/settings",
-              "essentials/navigation"
+              "concepts/shapes",
+              "concepts/sync-protocol",
+              "concepts/architecture"
             ]
           },
           {
-            "group": "Writing content",
+            "group": "Guides",
             "pages": [
-              "essentials/markdown",
-              "essentials/code",
-              "essentials/images",
-              "essentials/components",
-              "essentials/reusable-snippets"
+              "guides/auth-and-security",
+              "guides/write-patterns",
+              "guides/caching-and-cdn",
+              "guides/troubleshooting"
             ]
           },
           {
-            "group": "Agent ready",
+            "group": "Agents",
             "pages": [
-              "agent-ready/prompt",
-              "agent-ready/visibility",
-              "agent-ready/contextual",
-              "ai-tools/cursor",
-              "ai-tools/claude-code",
-              "ai-tools/windsurf"
+              "agents/overview",
+              "agents/quickstart",
+              "agents/entities",
+              "agents/shared-state"
+            ]
+          },
+          {
+            "group": "Integrations",
+            "pages": [
+              "integrations/react",
+              "integrations/tanstack-db",
+              "integrations/elixir",
+              "integrations/frameworks"
             ]
           }
         ]
       },
       {
-        "tab": "API reference",
+        "tab": "API Reference",
         "groups": [
           {
-            "group": "API documentation",
+            "group": "HTTP API",
             "pages": [
-              "api-reference/introduction"
+              "api/http-overview",
+              "api/http-shapes",
+              "api/http-config"
             ]
           },
           {
-            "group": "Endpoint examples",
+            "group": "TypeScript Client",
             "pages": [
-              "api-reference/endpoint/get",
-              "api-reference/endpoint/create",
-              "api-reference/endpoint/delete",
-              "api-reference/endpoint/webhook"
+              "api/typescript-client",
+              "api/shape-stream",
+              "api/types"
+            ]
+          },
+          {
+            "group": "Agents Runtime",
+            "pages": [
+              "api/agents-runtime",
+              "api/define-entity",
+              "api/handler-context"
             ]
           }
         ]
       }
-    ],
-    "global": {
-      "anchors": [
-        {
-          "anchor": "Documentation",
-          "href": "https://mintlify.com/docs",
-          "icon": "book-open-cover"
-        },
-        {
-          "anchor": "Blog",
-          "href": "https://mintlify.com/blog",
-          "icon": "newspaper"
-        }
-      ]
-    }
-  },
-  "logo": {
-    "light": "/logo/light.svg",
-    "dark": "/logo/dark.svg"
-  },
-  "navbar": {
-    "links": [
-      {
-        "label": "Support",
-        "href": "mailto:hi@mintlify.com"
-      }
-    ],
-    "primary": {
-      "type": "button",
-      "label": "Dashboard",
-      "href": "https://dashboard.mintlify.com"
-    }
-  },
-  "contextual": {
-    "options": [
-     "copy",
-     "view",
-     "chatgpt",
-     "claude",
-     "perplexity",
-     "mcp",
-     "cursor",
-     "vscode"
-   ]
-  },
-  "footer": {
-    "socials": {
-      "x": "https://x.com/mintlify",
-      "github": "https://github.com/mintlify",
-      "linkedin": "https://linkedin.com/company/mintlify"
-    }
+    ]
   }
 }

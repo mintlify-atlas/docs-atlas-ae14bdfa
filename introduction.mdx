@@ -1,0 +1,67 @@
+---
+title: "What is Electric? A real-time Postgres sync engine"
+description: "Learn what Electric is, how it fits into your stack, and why it solves the hard problems of real-time sync without you rolling your own solution."
+---
+
+Electric is a read-path sync engine for Postgres. This page explains what Electric does, how its architecture works, and where it fits in a modern application stack — whether you're building a web app, an edge service, or an AI agent that needs live data.
+
+## What is Electric?
+
+Electric solves the hard problems of sync: partial replication, fan-out, and data delivery. You point Electric at your Postgres database, and it exposes a streaming HTTP API that any client can consume to receive real-time updates.
+
+Electric is **read-path only**. It does not accept write mutations. Your application writes to Postgres through your existing API or backend; Electric streams those changes out to clients as they happen.
+
+```
+Postgres → Electric → clients / apps / agents
+```
+
+## Key value props
+
+**Real-time sync out of the box.** Electric tails the Postgres Write-Ahead Log (WAL) via logical replication and fans changes out to connected clients instantly. You don't need polling, WebSocket infrastructure, or a custom pub-sub layer.
+
+**Partial replication with Shapes.** Instead of replicating entire tables, clients subscribe to [Shapes](/concepts/shapes) — filtered subsets of a table defined by a SQL `WHERE` clause. Each client receives only the rows it needs.
+
+**HTTP API, CDN-compatible.** The sync protocol is built on plain HTTP. Shape streams are cache-friendly and work with CDNs and reverse proxies for high fan-out delivery at scale.
+
+**Agents platform.** Electric ships a built-in agents runtime for building durable AI agents that operate on live Postgres data. Agents can spawn sub-agents, share state, and react to real-time changes.
+
+## How it fits in your stack
+
+Electric sits between your Postgres database and your clients:
+
+1. **Postgres** holds your data and emits changes via logical replication.
+2. **Electric** connects to Postgres, reads the WAL, and serves an HTTP API.
+3. **Clients** — web apps, mobile apps, edge workers, AI agents — subscribe to Shapes over HTTP and receive a live stream of row-level changes.
+
+Your write path is unchanged. Clients write through your API to Postgres; Electric picks up those changes and streams them back out.
+
+## Architecture overview
+
+Electric is an Elixir application that connects to Postgres via `DATABASE_URL`. On startup it:
+
+1. Opens a logical replication connection to Postgres.
+2. Reads the WAL stream and applies it to in-memory shape caches.
+3. Exposes an HTTP endpoint (`/v1/shape`) where clients subscribe to named Shapes.
+
+When a client connects to a Shape endpoint, Electric sends an initial snapshot of the matching rows followed by a continuous changelog of inserts, updates, and deletes. The protocol uses HTTP long-polling with `ETag` and `If-None-Match` headers so it works transparently with CDNs.
+
+<Note>
+  Electric requires Postgres v14 or later with logical replication enabled (`wal_level=logical`) and a database user that holds the `REPLICATION` role. See [Deployment](/deployment) for setup details.
+</Note>
+
+## Explore further
+
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Run Electric with Docker and sync your first Postgres table in minutes.
+  </Card>
+  <Card title="Shapes" icon="filter" href="/concepts/shapes">
+    Learn how Shapes define partial replicas and how to filter with SQL WHERE clauses.
+  </Card>
+  <Card title="HTTP API" icon="globe" href="/api/http-overview">
+    Read the full reference for the `/v1/shape` endpoint and the sync protocol.
+  </Card>
+  <Card title="Agents platform" icon="robot" href="/agents/overview">
+    Build durable AI agents on live Postgres data with the Electric agents runtime.
+  </Card>
+</CardGroup>

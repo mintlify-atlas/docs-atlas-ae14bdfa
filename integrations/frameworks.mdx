@@ -1,0 +1,360 @@
+---
+title: "Framework integrations: Next.js, SvelteKit, and more"
+description: "Use Electric with any framework via a server-side proxy. Covers Next.js, TanStack Start, SvelteKit, React Native, and the y-electric Yjs provider."
+---
+
+Electric syncs Postgres over plain HTTP, so it works with any framework that can make HTTP requests. The key integration point is a **server-side proxy route** that forwards shape requests from clients to Electric while injecting credentials and enforcing authorization. This page shows the proxy pattern in Next.js, TanStack Start, and SvelteKit, plus notes on React Native and collaborative editing with the `@electric-sql/y-electric` Yjs provider.
+
+## Why a server proxy?
+
+You must never call Electric directly from a browser or mobile app in production. The proxy pattern provides three things:
+
+1. **Credential isolation** — `source_id` and `SOURCE_SECRET` stay on the server.
+2. **Authorization** — the server validates the user session before forwarding the request.
+3. **Shape scoping** — the server defines which `table` and `where` clause each client sees. Clients cannot override these.
+
+<Warning>
+Always define shapes (table name, WHERE clause) on the server side of the proxy. Letting clients supply the table or WHERE clause opens you up to unauthorized data access.
+</Warning>
+
+## Scaffolding a new app
+
+The `@electric-sql/start` CLI scaffolds a new Electric-ready project:
+
+```sh
+pnpx @electric-sql/start my-app
+```
+
+After scaffolding:
+
+```sh
+cd my-app
+pnpm claim   # connect to Electric Cloud
+pnpm deploy
+```
+
+---
+
+## Framework examples
+
+<Tabs>
+  <Tab title="TanStack Start">
+
+TanStack Start uses server file routes. The proxy is a `GET` handler that forwards only the Electric protocol query parameters and injects server-side credentials.
+
+```ts
+// app/routes/api/todos.ts
+import { createServerFileRoute } from '@tanstack/react-start/server'
+import { ELECTRIC_PROTOCOL_QUERY_PARAMS } from '@electric-sql/client'
+
+const ELECTRIC_URL = 'https://api.electric-sql.cloud/v1/shape'
+
+const serve = async ({ request }: { request: Request }) => {
+  const url = new URL(request.url)
+  const origin = new URL(ELECTRIC_URL)
+
+  // Forward only Electric protocol params (offset, handle, live, etc.)
+  url.searchParams.forEach((v, k) => {
+    if (ELECTRIC_PROTOCOL_QUERY_PARAMS.includes(k))
+      origin.searchParams.set(k, v)
+  })
+
+  // Server defines the shape
+  origin.searchParams.set('table', 'todos')
+  // Tenant isolation:
+  // origin.searchParams.set('where', `user_id = '${session.user.id}'`)
+  origin.searchParams.set('source_id', process.env.SOURCE_ID!)
+  origin.searchParams.set('secret', process.env.SOURCE_SECRET!)
+
+  const res = await fetch(origin)
+  const headers = new Headers(res.headers)
+  headers.delete('content-encoding')
+  headers.delete('content-length')
+  return new Response(res.body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers,
+  })
+}
+
+export const ServerRoute = createServerFileRoute('/api/todos').methods({
+  GET: serve,
+})
+```
+
+Your TanStack DB collection then points at `/api/todos`:
+
+```ts
+import { electricCollectionOptions } from '@tanstack/electric-db-collection'
+
+electricCollectionOptions({
+  id: 'todos',
+  shapeOptions: { url: '/api/todos' },
+  // ...
+})
+```
+
+  </Tab>
+  <Tab title="Next.js">
+
+Create an [API Route](https://nextjs.org/docs/app/building-your-application/routing/route-handlers) in `app/api/shape/[table]/route.ts` (App Router) or `pages/api/shape/[table].ts` (Pages Router):
+
+```ts
+// app/api/shape/todos/route.ts  (App Router)
+import { NextRequest } from 'next/server'
+
+const ELECTRIC_URL = process.env.ELECTRIC_URL ?? 'http://localhost:3000'
+const ELECTRIC_PROTOCOL_PARAMS = ['offset', 'handle', 'live', 'cursor']
+
+export async function GET(request: NextRequest) {
+  const url = new URL(request.url)
+  const origin = new URL(`${ELECTRIC_URL}/v1/shape`)
+
+  // Forward Electric protocol params only
+  url.searchParams.forEach((v, k) => {
+    if (ELECTRIC_PROTOCOL_PARAMS.includes(k)) {
+      origin.searchParams.set(k, v)
+    }
+  })
+
+  // Server defines the shape
+  origin.searchParams.set('table', 'todos')
+  origin.searchParams.set('source_id', process.env.SOURCE_ID!)
+  origin.searchParams.set('secret', process.env.SOURCE_SECRET!)
+
+  const res = await fetch(origin.toString())
+  const headers = new Headers(res.headers)
+  headers.delete('content-encoding')
+  headers.delete('content-length')
+
+  return new Response(res.body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers,
+  })
+}
+```
+
+Point `useShape` or your TanStack DB collection at `/api/shape/todos`.
+
+  </Tab>
+  <Tab title="SvelteKit">
+
+Create a server load function or an API endpoint in `src/routes/api/todos/+server.ts`:
+
+```ts
+// src/routes/api/todos/+server.ts
+import type { RequestHandler } from './$types'
+
+const ELECTRIC_URL = process.env.ELECTRIC_URL ?? 'http://localhost:3000'
+const ELECTRIC_PROTOCOL_PARAMS = ['offset', 'handle', 'live', 'cursor']
+
+export const GET: RequestHandler = async ({ url, locals }) => {
+  const origin = new URL(`${ELECTRIC_URL}/v1/shape`)
+
+  // Forward Electric protocol params only
+  url.searchParams.forEach((v, k) => {
+    if (ELECTRIC_PROTOCOL_PARAMS.includes(k)) {
+      origin.searchParams.set(k, v)
+    }
+  })
+
+  // Server defines the shape
+  origin.searchParams.set('table', 'todos')
+  // Tenant isolation example:
+  // origin.searchParams.set('where', `user_id = '${locals.user.id}'`)
+  origin.searchParams.set('source_id', process.env.SOURCE_ID!)
+  origin.searchParams.set('secret', process.env.SOURCE_SECRET!)
+
+  const res = await fetch(origin.toString())
+  const headers = new Headers(res.headers)
+  headers.delete('content-encoding')
+  headers.delete('content-length')
+
+  return new Response(res.body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers,
+  })
+}
+```
+
+Then use `useShape` from `@electric-sql/react` (or your framework's equivalent) pointing at `/api/todos`.
+
+  </Tab>
+</Tabs>
+
+---
+
+## Common proxy rules
+
+Regardless of framework, every proxy must follow these rules:
+
+<Steps>
+  <Step title="Import ELECTRIC_PROTOCOL_QUERY_PARAMS">
+    Use `ELECTRIC_PROTOCOL_QUERY_PARAMS` from `@electric-sql/client` to forward the correct Electric wire-protocol parameters (`offset`, `handle`, `live`, `cursor`, etc.). Forwarding all query params is a security risk; forwarding none breaks the sync protocol.
+  </Step>
+  <Step title="Delete content-encoding and content-length headers">
+    Electric sends compressed, chunked responses. When you re-stream the body through your proxy, the `content-encoding` and `content-length` headers from upstream no longer apply and will cause errors in some runtimes.
+  </Step>
+  <Step title="Set table and where on the server">
+    Never read these from the incoming request. The server is the only authority on which table and which rows a user may access.
+  </Step>
+  <Step title="Inject credentials server-side">
+    Read `SOURCE_ID` and `SOURCE_SECRET` from environment variables. Never expose them to the client.
+  </Step>
+</Steps>
+
+---
+
+## React Native
+
+Electric works in React Native with `@electric-sql/react`'s `useShape` hook. One additional dependency is required:
+
+```sh
+npm install react-native-random-uuid
+```
+
+Import it at the top of your app entry point before any Electric code runs:
+
+```ts
+// index.ts or App.tsx
+import 'react-native-random-uuid'
+```
+
+This polyfills `crypto.randomUUID`, which Electric's TypeScript client uses internally.
+
+---
+
+## Collaborative editing with Yjs
+
+The `@electric-sql/y-electric` package is a [Yjs](https://yjs.dev) connection provider that uses Electric as the sync transport for `Y.Doc` document updates and awareness state.
+
+### Install
+
+```sh
+npm install @electric-sql/y-electric yjs y-protocols
+```
+
+### Basic setup
+
+```ts
+import * as Y from 'yjs'
+import {
+  ElectricProvider,
+  LocalStorageResumeStateProvider,
+} from '@electric-sql/y-electric'
+import { Awareness } from 'y-protocols/awareness'
+import { parseToDecoder } from '@electric-sql/y-electric/utils'
+
+const ydoc = new Y.Doc()
+const awareness = new Awareness(ydoc)
+const resumeStateProvider = new LocalStorageResumeStateProvider('my-doc')
+
+const provider = new ElectricProvider({
+  doc: ydoc,
+  documentUpdates: {
+    shape: {
+      url: SHAPE_PROXY_URL,
+      params: {
+        table: `ydoc_update`,
+        where: `room = '${room}'`,
+      },
+      parser: parseToDecoder,
+    },
+    sendUrl: DOC_UPDATES_SEND_URL,
+    getUpdateFromRow: (row) => row.op,
+  },
+  awarenessUpdates: {
+    shape: {
+      url: SHAPE_PROXY_URL,
+      params: {
+        table: `ydoc_awareness`,
+        where: `room = '${room}'`,
+      },
+      parser: parseToDecoder,
+    },
+    sendUrl: AWARENESS_UPDATES_SEND_URL,
+    protocol: awareness,
+    getUpdateFromRow: (row) => row.op,
+  },
+  resumeState: resumeStateProvider.load(),
+})
+
+resumeStateProvider.subscribeToResumeState(provider)
+```
+
+### Postgres schema for document updates
+
+```sql
+CREATE TABLE ydoc_updates (
+  id   uuid DEFAULT uuid_generate_v4() PRIMARY KEY,
+  room text NOT NULL,
+  op   bytea NOT NULL
+);
+```
+
+Your write API inserts binary update bodies directly:
+
+```sql
+INSERT INTO ydoc_updates (room, op) VALUES ($1, $2)
+```
+
+### Postgres schema for awareness
+
+```sql
+CREATE TABLE ydoc_awareness (
+  client_id text,
+  room      text,
+  op        bytea NOT NULL,
+  updated   timestamptz DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (client_id, room)
+);
+```
+
+Upsert on conflict so each client keeps one row:
+
+```sql
+INSERT INTO ydoc_awareness (room, client_id, op, updated)
+VALUES ($1, $2, $3, now())
+ON CONFLICT (client_id, room)
+DO UPDATE SET op = $3, updated = now()
+```
+
+<Tip>
+Add a database trigger to garbage-collect stale awareness rows. `y-electric` cannot reliably detect when a client disconnects, so rows older than 30 seconds can safely be deleted.
+</Tip>
+
+---
+
+## Local development: HTTP/2
+
+Electric benefits significantly from HTTP/2 multiplexing. Without it, browsers limit connections to 6 per domain, which makes multiple concurrent shapes appear slow. HTTP/2 requires HTTPS.
+
+Use [Caddy](https://caddyserver.com) as an HTTP/2 reverse proxy in local development:
+
+```sh
+caddy trust   # install the local root certificate (may require sudo)
+caddy start
+```
+
+Electric Cloud and most production hosting platforms provide HTTP/2 automatically.
+
+---
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="TanStack DB integration" icon="database" href="/integrations/tanstack-db">
+    Add a full optimistic mutation layer on top of Electric shapes.
+  </Card>
+  <Card title="React useShape hook" icon="atom" href="/integrations/react">
+    The low-level hook for syncing a shape into a React component.
+  </Card>
+  <Card title="Elixir client" icon="code" href="/integrations/elixir">
+    Sync shapes into server-side Elixir applications.
+  </Card>
+  <Card title="Auth guide" icon="lock" href="https://electric-sql.com/docs/guides/auth">
+    Row-level authorization and authenticated proxies.
+  </Card>
+</CardGroup>

@@ -1,0 +1,80 @@
+---
+title: "Electric Agents: build durable AI workflows on Postgres"
+description: "Build long-lived, restartable AI agents backed by Postgres and durable streams. Learn key concepts — entities, wakes, state, and the five-package system."
+---
+
+Electric Agents is a platform for building durable AI agents that run on your own infrastructure. Each agent is modelled as a named, addressable entity whose entire history lives in an append-only stream persisted to Postgres. Because state is durable rather than in-memory, agents survive restarts, scale to zero when idle, and wake on demand — triggered by an incoming message, a scheduled cron, or a change to observed state.
+
+## How it works
+
+Every entity owns an append-only **durable stream**. On each wake, the runtime replays that stream and materializes it into typed [TanStack DB](https://tanstack.com/db/latest) collections. It then builds a `HandlerContext` and calls your entity's single `handler(ctx, wake)` entry point. There is no separate setup or loader phase — the handler is the only thing you write.
+
+```
+Postgres / durable streams
+        │
+        ▼
+  agents-server  ──wakes──►  your handler(ctx, wake)
+                                     │
+                              HandlerContext
+                              ├── ctx.db         (TanStack DB collections)
+                              ├── ctx.agent       (LLM runner)
+                              ├── ctx.spawn()     (child entities)
+                              ├── ctx.send()      (outbound messages)
+                              ├── ctx.observe()   (watch other entities / shared state)
+                              └── ctx.mkdb()      (create shared state streams)
+```
+
+## Key concepts
+
+| Concept | Description |
+|---|---|
+| **Entity** | A named, durable agent. Identified by type and ID. Has typed state and a single `handler` function. |
+| **Wake** | An event that causes an entity's handler to run. Common types: `firstWake`, `message_received`, `runFinished`, scheduled cron. |
+| **HandlerContext** | The object passed to `handler(ctx, wake)`. Exposes the entity's materialized DB, LLM runner, and coordination primitives. |
+| **State** | TanStack DB collections auto-generated from the `state` definition. Reads via `ctx.db.collections`, writes via `ctx.db.actions`. |
+| **Spawning** | Creating child entities with `ctx.spawn(type, id, args)`. Returns a handle for sending messages and reading results. |
+| **Shared state** | A named `StreamDB` (created with `ctx.mkdb`) that multiple entities can observe and write to. Used for multi-agent coordination. |
+
+## The five packages
+
+The agents subsystem is split across five packages under `packages/`:
+
+| Package | Description |
+|---|---|
+| `agents-runtime` | Core runtime — `defineEntity`, `HandlerContext`, handler lifecycle, state materialization, timeline helpers |
+| `agents-server` | Orchestration server — wake registry, scheduling, Electric + Postgres integration, embedded durable streams |
+| `agents` | Built-in agents: **Horton** (orchestrator with bash/read/write/edit/fetch/search tools) and **Worker** (task executor) |
+| `agents-server-ui` | React dashboard for monitoring entities, streams, and wakes |
+| `agents-server-conformance-tests` | Conformance test suite for `agents-server` implementations |
+
+## Built-in agents
+
+Two built-in agents ship in the `@electric-ax/agents` package:
+
+- **Horton** — the primary orchestrator. Uses `claude-sonnet-4-6` and ships with bash, file read/write/edit, URL fetch, and web search tools. Can spawn Worker entities for parallel task execution and Coder entities for coding sessions.
+- **Worker** — a general-purpose task executor. Horton spawns Worker instances to run subtasks in parallel. Workers report back via the entity messaging system.
+
+Use `createBuiltinAgentHandler` from `@electric-ax/agents` to register both types in your own runtime.
+
+## Agent state and the timeline
+
+Every write your handler makes (`ctx.db.actions.<name>_insert / _update / _delete`) is appended to the entity's durable stream. On the next wake, the runtime materializes the full stream back into collections — so your handler always starts with a consistent, up-to-date view of the entity's state, even after a restart.
+
+The `@electric-ax/agents-runtime` package also exports timeline helpers (`createEntityIncludesQuery`, `getEntityState`, `buildSections`, `timelineToMessages`) used by the UI layer to render the agent's full history.
+
+## Where to go next
+
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/agents/quickstart">
+    Install deps, start backing services, and run your first agent in six steps.
+  </Card>
+  <Card title="Defining entities" icon="cube" href="/agents/entities">
+    Learn the full `defineEntity` API: schemas, state, handler context, and coordination primitives.
+  </Card>
+  <Card title="Shared state" icon="database" href="/agents/shared-state">
+    Create shared StreamDB instances that multiple agents can read and write for multi-agent coordination.
+  </Card>
+  <Card title="agents-runtime API" icon="code" href="/api/agents-runtime">
+    Full API reference for `@electric-ax/agents-runtime`.
+  </Card>
+</CardGroup>

@@ -1,0 +1,170 @@
+---
+title: "Deploying Electric: Docker, Compose, and Electric Cloud"
+description: "Run Electric in production with a self-hosted Docker or Docker Compose setup, or provision everything instantly with Electric Cloud and a single CLI command."
+---
+
+Electric can be deployed in two ways: self-hosted using Docker on your own infrastructure, or via Electric Cloud where provisioning is handled for you. This page covers both approaches, Postgres requirements, and all available environment variables.
+
+<Tabs>
+  <Tab title="Self-hosted">
+
+    ## Postgres requirements
+
+    Before running Electric, make sure your Postgres instance meets these requirements:
+
+    - **Postgres v14 or later**
+    - Logical replication enabled: `wal_level=logical` in `postgresql.conf`
+    - A database user with the `REPLICATION` role
+
+    To grant the replication role:
+
+    ```sql
+    ALTER USER your_user REPLICATION;
+    ```
+
+    To check your current `wal_level`:
+
+    ```sql
+    SHOW wal_level;
+    ```
+
+    If `wal_level` is not `logical`, update `postgresql.conf` and restart Postgres.
+
+    ## Docker
+
+    Run Electric as a Docker container, connected to your Postgres database:
+
+    ```bash
+    docker run \
+      -e DATABASE_URL=postgresql://user:pass@host/db \
+      -e ELECTRIC_INSECURE=true \
+      -p 3000:3000 \
+      electricsql/electric
+    ```
+
+    <Warning>
+      `ELECTRIC_INSECURE=true` disables authentication on the Electric HTTP API. Use this only in development or when you have secured the API through an external proxy or firewall. In production, set `ELECTRIC_SECRET` instead.
+    </Warning>
+
+    The health endpoint is available at `http://localhost:3000/v1/health`. Electric starts serving shape requests once it reports healthy.
+
+    ## Docker Compose
+
+    For a complete local or self-hosted setup with Postgres and Electric together, use Docker Compose. The following configuration is based on the reference setup in the Electric repository:
+
+    ```yaml
+    name: 'electric-backend'
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        environment:
+          POSTGRES_DB: electric
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: password
+        ports:
+          - 54321:5432
+        volumes:
+          - ./postgres.conf:/etc/postgresql/postgresql.conf:ro
+        tmpfs:
+          - /var/lib/postgresql/data
+          - /tmp
+        command:
+          - postgres
+          - -c
+          - config_file=/etc/postgresql/postgresql.conf
+
+      backend:
+        image: electricsql/electric:canary
+        environment:
+          DATABASE_URL: postgresql://postgres:password@postgres:5432/electric?sslmode=disable
+          # Not suitable for production. Only use insecure mode in development
+          # or if you've otherwise secured the Electric API.
+          # See https://electric-sql.com/docs/guides/security
+          ELECTRIC_INSECURE: true
+        ports:
+          - 3000:3000
+        depends_on:
+          - postgres
+    ```
+
+    Your `postgres.conf` must include `wal_level = logical`. Start the stack with:
+
+    ```bash
+    docker compose up
+    ```
+
+    ## Environment variables
+
+    | Variable | Required | Description |
+    |---|---|---|
+    | `DATABASE_URL` | Yes | PostgreSQL connection string, e.g. `postgresql://user:pass@host/db` |
+    | `ELECTRIC_INSECURE` | Dev only | Set to `true` to disable API authentication. Never use in production without external access controls. |
+    | `ELECTRIC_SECRET` | Production | Secret token clients must present to authenticate with the HTTP API. Required when `ELECTRIC_INSECURE` is not set. |
+    | `ELECTRIC_LIVE_DASHBOARD_PORT` | No | Port to expose the Phoenix LiveDashboard for real-time system monitoring. Not started when unset. |
+
+    <Warning>
+      The LiveDashboard endpoint (`ELECTRIC_LIVE_DASHBOARD_PORT`) is completely unauthenticated. Anyone with network access to that port can view internal system state. In production, restrict access using firewall rules or network policies. Do not expose it to the public internet.
+    </Warning>
+
+    ### LiveDashboard
+
+    Electric includes an optional [Phoenix LiveDashboard](https://github.com/phoenixframework/phoenix_live_dashboard) for monitoring VM metrics, process info, and ETS tables in real time. Enable it by setting the port:
+
+    ```bash
+    ELECTRIC_LIVE_DASHBOARD_PORT=4000
+    ```
+
+    The dashboard is then available at `http://localhost:4000`.
+
+  </Tab>
+  <Tab title="Electric Cloud">
+
+    ## Electric Cloud
+
+    Electric Cloud is a zero-ops hosting option. It provisions a Neon Postgres database and an Electric sync service, writes credentials to your local environment, and scaffolds a ready-to-run application.
+
+    ### Bootstrap a new project
+
+    Use the `@electric-sql/start` CLI to create a new app with everything pre-configured:
+
+    ```bash
+    pnpx @electric-sql/start my-electric-app
+    ```
+
+    This command:
+
+    1. Pulls the [TanStack DB web starter](https://github.com/electric-sql/electric/tree/main/examples/tanstack-db-web-starter) template using `gitpick`
+    2. Provisions cloud resources — a Neon Postgres database and an Electric Cloud sync service
+    3. Fetches credentials and writes them to your local `.env`
+    4. Adds `psql`, `claim`, and `deploy` scripts to `package.json`
+
+    ### Generated environment variables
+
+    | Variable | Description |
+    |---|---|
+    | `DATABASE_URL` | PostgreSQL connection string for your provisioned Neon database |
+    | `ELECTRIC_SECRET` | Authentication secret for your Electric Cloud sync service |
+    | `ELECTRIC_SOURCE_ID` | Identifier for your Electric sync service instance |
+
+    ### Available commands
+
+    Once bootstrapped, use these scripts from your project directory:
+
+    ```bash
+    pnpm dev      # Start the development server
+    pnpm psql     # Connect to your Postgres database
+    pnpm claim    # Claim temporary resources to your permanent account
+    pnpm deploy   # Deploy to Netlify with all environment variables configured
+    ```
+
+    ### Claiming resources
+
+    When you run `pnpx @electric-sql/start`, it provisions temporary resources. Run `pnpm claim` to transfer them to your permanent Electric Cloud and Neon accounts.
+
+    <Tip>
+      Electric Cloud removes the need to manage Postgres logical replication configuration, Electric container lifecycle, or scaling. It's the fastest path to production.
+    </Tip>
+
+  </Tab>
+</Tabs>

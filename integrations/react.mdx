@@ -1,0 +1,196 @@
+---
+title: "React integration with Electric using useShape hook"
+description: "Sync live Postgres data into React components with @electric-sql/react. Covers installation, the useShape hook API, global shape caching, and selector patterns."
+---
+
+The `@electric-sql/react` package exposes a `useShape` hook that pulls a live Electric [shape](https://electric-sql.com/docs/guides/shapes) directly into your React component state. Whenever the underlying Postgres data changes, the hook re-renders with the latest rows — no polling, no manual subscriptions. This page covers installation, the complete hook signature, return value, and practical usage patterns.
+
+## Installation
+
+<CodeGroup>
+
+```bash npm
+npm i @electric-sql/react
+```
+
+```bash pnpm
+pnpm add @electric-sql/react
+```
+
+```bash yarn
+yarn add @electric-sql/react
+```
+
+</CodeGroup>
+
+`@electric-sql/react` requires React 18.3.1 or later.
+
+## Basic usage
+
+Import `useShape` and pass it a shape URL and table name. The hook returns an object with `data`, `isLoading`, and `error` fields.
+
+```tsx
+import { useShape } from '@electric-sql/react'
+
+export default function MyComponent() {
+  const { isLoading, data } = useShape({
+    url: 'http://my-api.com/shape',
+    params: {
+      table: `foo`,
+    },
+  })
+
+  if (isLoading) {
+    return <div>loading</div>
+  }
+
+  return (
+    <div>
+      {data.map((foo) => (
+        <div key={foo.id}>{foo.title}</div>
+      ))}
+    </div>
+  )
+}
+```
+
+<Warning>
+In production you should never call Electric directly from your frontend. Proxy shape requests through your server to keep credentials out of the browser and enforce row-level authorization. See [Framework integrations](/integrations/frameworks) for proxy examples.
+</Warning>
+
+## Hook signature
+
+`useShape` accepts all [`ShapeStreamOptions`](https://electric-sql.com/docs/api/clients/typescript) plus an optional `selector` function:
+
+```ts
+useShape<SourceData, Selection>({
+  // Required
+  url: string                      // Shape endpoint URL
+
+  // Shape parameters
+  params?: {
+    table?: string                 // Postgres table name
+    where?: string                 // SQL WHERE clause
+    columns?: string[]             // Column subset (must include PK)
+  }
+
+  // ShapeStreamOptions pass-throughs
+  parser?: {                       // Custom type parsers
+    timestamptz?: (v: string) => Date
+    // ... any Postgres type
+  }
+  fetchClient?: typeof fetch       // Custom fetch implementation (useful for testing)
+  onError?: (error: Error) => void // Error callback
+
+  // Selector (optional)
+  selector?: (result: UseShapeResult<SourceData>) => Selection
+})
+```
+
+## Return value
+
+```ts
+interface UseShapeResult<T> {
+  data: T[]               // Current rows in the shape
+  isLoading: boolean      // True during the initial fetch only
+  lastSyncedAt?: number   // Unix timestamp of last sync (undefined while loading)
+  error: Error | false    // The error, or false if none
+  isError: boolean        // Convenience boolean
+  shape: Shape<T>         // The underlying Shape instance
+  stream: ShapeStream<T>  // The underlying ShapeStream instance
+}
+```
+
+## Complete example with typed rows
+
+```tsx
+import { useShape } from '@electric-sql/react'
+
+type Todo = {
+  id: string
+  title: string
+  completed: boolean
+  created_at: string
+}
+
+export default function TodoList() {
+  const { data: todos, isLoading, isError, error } = useShape<Todo>({
+    url: '/api/shape/todos',
+    params: {
+      table: 'todos',
+      where: 'completed = false',
+    },
+    parser: {
+      timestamptz: (date: string) => new Date(date),
+    },
+  })
+
+  if (isLoading) return <p>Loading todos…</p>
+  if (isError) return <p>Error: {String(error)}</p>
+
+  return (
+    <ul>
+      {todos.map((todo) => (
+        <li key={todo.id}>{todo.title}</li>
+      ))}
+    </ul>
+  )
+}
+```
+
+## Shape and stream caching
+
+`Shape` and `ShapeStream` instances are **cached globally** using a hash of the options you pass. If two components call `useShape` with identical options, they share a single underlying stream — no duplicate HTTP connections, no duplicated data. The hook also returns a **stable reference** when the data has not changed, so React's reconciler only re-renders components that actually need to update.
+
+```tsx
+// Both components share one ShapeStream — free to use in as many components as you like
+function ComponentA() {
+  const { data } = useShape({ url: '/api/shape/todos', params: { table: 'todos' } })
+  // ...
+}
+
+function ComponentB() {
+  const { data } = useShape({ url: '/api/shape/todos', params: { table: 'todos' } })
+  // ...
+}
+```
+
+## Selector pattern
+
+Use the `selector` option to derive a value from the full result and avoid unnecessary re-renders. The hook only re-renders when the selector's return value changes.
+
+```tsx
+const todoCount = useShape({
+  url: '/api/shape/todos',
+  params: { table: 'todos' },
+  selector: ({ data }) => data.length,
+})
+// todoCount is a number, not the full UseShapeResult
+```
+
+## Preloading a shape
+
+You can eagerly populate the cache before a component mounts using the `preloadShape` helper:
+
+```ts
+import { preloadShape } from '@electric-sql/react'
+
+// In a route loader or app bootstrap:
+await preloadShape({
+  url: '/api/shape/todos',
+  params: { table: 'todos' },
+})
+```
+
+When the component later calls `useShape` with the same options, it reads from the already-populated cache with `isLoading: false`.
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="TanStack DB integration" icon="database" href="/integrations/tanstack-db">
+    Add optimistic mutations and live queries on top of Electric shapes.
+  </Card>
+  <Card title="Framework integrations" icon="code" href="/integrations/frameworks">
+    Proxy patterns for Next.js, SvelteKit, TanStack Start, and React Native.
+  </Card>
+</CardGroup>

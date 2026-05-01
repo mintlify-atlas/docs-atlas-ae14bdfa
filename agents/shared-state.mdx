@@ -1,0 +1,166 @@
+---
+title: "Shared state between Electric agents using ctx.mkdb"
+description: "Use ctx.mkdb and ctx.observe to create named StreamDB instances that multiple entities share, enabling multi-agent coordination over durable streams."
+---
+
+Shared state lets multiple entities coordinate without passing messages back and forth. Instead of polling or signalling, one entity creates a named `StreamDB` and others observe it — reading and writing to the same durable collections. When the stream changes, any entity that registered a wake condition on it will be woken automatically. This pattern is the foundation for multi-agent workflows like research tasks with a shared findings board, chatroom participation, and distributed pipelines.
+
+## Creating a shared database: `ctx.mkdb`
+
+Call `ctx.mkdb(name, schema)` to create the backing durable stream. This must happen **once** — the call throws if the stream already exists. The conventional place to call it is inside a `ctx.firstWake` guard so it only runs on the entity's first wake.
+
+```typescript
+const boardSchema = {
+  findings: {
+    schema: z.object({
+      key: z.string(),
+      domain: z.string(),
+      finding: z.string(),
+    }),
+    type: `finding`,
+    primaryKey: `key`,
+  },
+}
+
+if (ctx.firstWake) {
+  ctx.mkdb(`board-1`, boardSchema)
+}
+```
+
+The schema follows the same structure as the `state` field in `defineEntity`: a map of collection names to `{ schema, type, primaryKey }` definitions.
+
+## Observing shared state: `ctx.observe(db(...))`
+
+Once the stream exists, any entity — including the creator — can get a read/write handle by calling `ctx.observe` with the `db(name, schema)` observation source.
+
+```typescript
+import { db } from '@electric-ax/agents-runtime'
+
+const board = await ctx.observe(db(`board-1`, boardSchema))
+```
+
+<Warning>
+The `observe()` call must happen on **every wake** (including `firstWake`) so that the wake registration persists. Place it **before** any early-return guards.
+</Warning>
+
+## Writing to shared state
+
+The handle returned by `ctx.observe(db(...))` exposes `insert`, `update`, and `delete` methods on each collection defined in the schema:
+
+```typescript
+board.findings.insert({
+  key: `f-1`,
+  domain: `security`,
+  finding: `XSS found`,
+})
+
+board.findings.update(`f-1`, (draft) => {
+  draft.finding = `XSS found in /login — CVSS 7.2`
+})
+
+board.findings.delete(`f-1`)
+```
+
+## Reading shared state
+
+Use standard TanStack DB collection reads on the handle. You can call `.get(key)` for a single row or `.toArray` for all rows:
+
+```typescript
+const finding = board.findings.get(`f-1`)
+const allFindings = board.findings.toArray
+```
+
+## Complete example
+
+The following example shows the typical pattern end-to-end: a coordinator entity creates the shared board on its first wake, then a worker entity joins it and appends findings.
+
+```typescript
+import { z } from 'zod'
+import { db, defineEntity } from '@electric-ax/agents-runtime'
+
+// Shared schema — defined once, referenced by both entities
+const boardSchema = {
+  findings: {
+    schema: z.object({
+      key: z.string(),
+      domain: z.string(),
+      finding: z.string(),
+    }),
+    type: `finding`,
+    primaryKey: `key`,
+  },
+}
+
+// Coordinator: creates the board and spawns workers
+defineEntity(`coordinator`, {
+  description: `Creates shared board and spawns researchers`,
+
+  creationSchema: z.object({ topic: z.string() }),
+
+  async handler(ctx, wake) {
+    // Observe must come before any early-return so the wake registration persists
+    const board = await ctx.observe(db(`board-1`, boardSchema))
+
+    if (ctx.firstWake) {
+      ctx.mkdb(`board-1`, boardSchema)
+
+      await ctx.spawn(`researcher`, `r-1`, { boardId: `board-1`, domain: `security` })
+      await ctx.spawn(`researcher`, `r-2`, { boardId: `board-1`, domain: `performance` })
+      return
+    }
+
+    // On subsequent wakes, inspect what the researchers found
+    const allFindings = board.findings.toArray
+    ctx.useAgent({
+      systemPrompt: `Summarise the research findings concisely.`,
+      model: `claude-sonnet-4-5-20250929`,
+      tools: [...ctx.electricTools],
+    })
+    await ctx.agent.run()
+  },
+})
+
+// Researcher: observes the same board and appends findings
+defineEntity(`researcher`, {
+  description: `Appends findings to a shared board`,
+
+  creationSchema: z.object({
+    boardId: z.string(),
+    domain: z.string(),
+  }),
+
+  async handler(ctx, wake) {
+    const board = await ctx.observe(db(ctx.args.boardId, boardSchema))
+
+    if (ctx.firstWake) {
+      board.findings.insert({
+        key: `f-1`,
+        domain: ctx.args.domain,
+        finding: `XSS found`,
+      })
+    }
+  },
+})
+```
+
+## Wake on shared state changes
+
+You can wake an entity whenever the shared stream changes by passing a `wake` option to `ctx.observe`. The `collections` filter matches the `type` field defined in the schema (not the collection key name):
+
+```typescript
+// Schema: type: 'shared:message'  ← match on this value
+const chatroom = await ctx.observe(db(chatroomId, chatroomSchema), {
+  wake: { on: 'change', collections: ['shared:message'] },
+})
+```
+
+<Note>
+The `collections` array matches the `type` value in the schema definition, not the collection key. Using the wrong string means the entity will never wake on changes.
+</Note>
+
+## Use cases
+
+- **Shared findings board** — a coordinator spawns multiple researcher entities that each write findings to the same board; the coordinator wakes when all researchers have finished and synthesises the results.
+- **Multi-agent chatroom** — each participant entity observes a shared message stream and wakes when a new message arrives.
+- **Distributed pipelines** — a pipeline entity writes task records to a shared DB; worker entities observe it, claim tasks, and write results back.
+- **Cross-entity dashboards** — the `agents-server-ui` and custom UIs can subscribe to shared state streams via Electric sync to display live multi-agent activity.

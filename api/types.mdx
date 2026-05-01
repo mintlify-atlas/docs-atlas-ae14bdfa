@@ -1,0 +1,475 @@
+---
+title: "Electric TypeScript types exported by @electric-sql/client"
+description: "All types exported by @electric-sql/client: Row, Value, Message, ChangeMessage, ControlMessage, ShapeStreamOptions, Offset, and Postgres snapshot types."
+---
+
+The `@electric-sql/client` package exports a comprehensive set of TypeScript types that describe the shape log protocol, message structures, and configuration options. This page covers all exported types from `src/types.ts` and the type guards from `src/helpers.ts`, along with TypeScript examples showing how to use them in practice.
+
+## Core data types
+
+### `Row<Extensions>`
+
+The base type for a shape row. A record of string keys to `Value<Extensions>`.
+
+```typescript
+type Row<Extensions = never> = Record<string, Value<Extensions>>
+```
+
+By default (no extensions), values are `string | number | boolean | bigint | null` or nested arrays/objects of those types. The `Extensions` parameter lets you declare additional value types when using a custom parser.
+
+```typescript
+// Default: values are string | number | boolean | bigint | null | nested
+type TodoRow = Row  // Record<string, Value>
+
+// With date parser extension
+type ParsedRow = Row<Date>  // values may also be Date
+```
+
+### `Value<Extensions>`
+
+The union of all possible column values.
+
+```typescript
+type Value<Extensions = never> =
+  | string
+  | number
+  | boolean
+  | bigint
+  | null
+  | Extensions
+  | Value<Extensions>[]
+  | { [key: string]: Value<Extensions> }
+```
+
+### `Offset`
+
+A string cursor identifying a position in the shape log. Valid formats are:
+
+```typescript
+type Offset =
+  | `-1`                       // start of log (initial fetch)
+  | `now`                      // current head
+  | `${number}_${number}`      // lsn_sequence
+  | `${bigint}_${number}`      // large lsn_sequence
+```
+
+You typically don't construct `Offset` values manually — the `ShapeStream` manages them internally. Pass a saved `offset` and `handle` in `ShapeStreamOptions` to resume a local cache.
+
+---
+
+## Message types
+
+### `Message<T>`
+
+The top-level union of all message types delivered to `ShapeStream` subscribers.
+
+```typescript
+type Message<T extends Row<unknown> = Row> =
+  | ControlMessage
+  | EventMessage
+  | ChangeMessage<T>
+```
+
+Use the type guards `isChangeMessage` and `isControlMessage` to narrow this union in subscriber callbacks.
+
+### `ChangeMessage<T>`
+
+A data message representing a single row insert, update, or delete.
+
+<ResponseField name="key" type="string" required>
+  Unique row identifier within the shape. Stable across the lifetime of a shape handle.
+</ResponseField>
+
+<ResponseField name="value" type="T" required>
+  The current row data. For updates with `replica: "default"` (the default), only changed columns are populated.
+</ResponseField>
+
+<ResponseField name="old_value" type="Partial<T>">
+  The previous values of changed columns. Only present for update messages when `replica: "full"` is set.
+</ResponseField>
+
+<ResponseField name="headers" type="object" required>
+  <Expandable title="headers fields">
+    <ResponseField name="operation" type='"insert" | "update" | "delete"' required>
+      The type of change.
+    </ResponseField>
+    <ResponseField name="txids" type="number[]">
+      Transaction IDs that produced this change. Used with `isVisibleInSnapshot` for snapshot-consistency checks.
+    </ResponseField>
+    <ResponseField name="tags" type="MoveTag[]">
+      Move tags present when the shape has a subquery WHERE clause.
+    </ResponseField>
+    <ResponseField name="removed_tags" type="MoveTag[]">
+      Tags removed from this row by a move-out event.
+    </ResponseField>
+    <ResponseField name="active_conditions" type="boolean[]">
+      Per-condition active flags for move pattern matching.
+    </ResponseField>
+  </Expandable>
+</ResponseField>
+
+```typescript
+import { isChangeMessage, type ChangeMessage } from '@electric-sql/client'
+
+interface Todo { id: string; title: string; done: boolean }
+
+stream.subscribe((messages) => {
+  messages.forEach((msg) => {
+    if (isChangeMessage<Todo>(msg)) {
+      const todo: ChangeMessage<Todo> = msg
+      console.log(todo.headers.operation, todo.key, todo.value.title)
+    }
+  })
+})
+```
+
+### `ControlMessage`
+
+A protocol message that carries stream-level signals rather than row data.
+
+<ResponseField name="headers.control" type="string" required>
+  One of:
+  - `"up-to-date"` — the stream has caught up to the latest Postgres state. Also carries `global_last_seen_lsn` when in SSE mode.
+  - `"must-refetch"` — the shape has been invalidated; the client must discard accumulated state and start over.
+  - `"snapshot-end"` — end of an initial snapshot batch, with `xmin`, `xmax`, `xip_list` snapshot metadata.
+  - `"subset-end"` — end of a subset snapshot, with the `SubsetParams` that produced it.
+</ResponseField>
+
+```typescript
+import { isControlMessage } from '@electric-sql/client'
+
+stream.subscribe((messages) => {
+  messages.forEach((msg) => {
+    if (isControlMessage(msg) && msg.headers.control === 'up-to-date') {
+      console.log('Shape is fully synced')
+    }
+  })
+})
+```
+
+### `EventMessage`
+
+An internal protocol message carrying move-in or move-out events for shapes with subquery WHERE clauses. Most applications do not need to handle these directly.
+
+```typescript
+type EventMessage = {
+  headers: Header & {
+    event: 'move-out' | 'move-in'
+    patterns: MovePattern[]
+  }
+}
+```
+
+### `Operation`
+
+```typescript
+type Operation = 'insert' | 'update' | 'delete'
+```
+
+---
+
+## Snapshot types
+
+### `PostgresSnapshot`
+
+Represents Postgres transaction visibility information at a point in time. All fields are encoded as strings but represent `uint64` values.
+
+<ResponseField name="xmin" type="`${bigint}`" required>
+  Minimum active transaction ID. Transactions with `xid < xmin` are visible.
+</ResponseField>
+
+<ResponseField name="xmax" type="`${bigint}`" required>
+  Maximum committed transaction ID. Transactions with `xid >= xmax` are not visible.
+</ResponseField>
+
+<ResponseField name="xip_list" type="`${bigint}`[]" required>
+  List of transaction IDs that were active (in-progress) at snapshot time. These are not visible even though `xid < xmax`.
+</ResponseField>
+
+### `NormalizedPgSnapshot`
+
+Same as `PostgresSnapshot` but with all fields parsed to native `bigint`.
+
+```typescript
+type NormalizedPgSnapshot = {
+  xmin: bigint
+  xmax: bigint
+  xip_list: bigint[]
+}
+```
+
+### `SnapshotMetadata`
+
+Returned by `requestSnapshot` and `fetchSnapshot`. Contains snapshot coordinates for use with `isVisibleInSnapshot`.
+
+<ResponseField name="snapshot_mark" type="number" required>
+  Random number reflected in the `snapshot_mark` header on snapshot items.
+</ResponseField>
+
+<ResponseField name="database_lsn" type="string" required>
+  Postgres LSN at the time the snapshot was taken.
+</ResponseField>
+
+<ResponseField name="xmin" type="`${bigint}`" required>
+  From `PostgresSnapshot`.
+</ResponseField>
+
+<ResponseField name="xmax" type="`${bigint}`" required>
+  From `PostgresSnapshot`.
+</ResponseField>
+
+<ResponseField name="xip_list" type="`${bigint}`[]" required>
+  From `PostgresSnapshot`.
+</ResponseField>
+
+---
+
+## Configuration types
+
+### `ShapeStreamOptions<T>`
+
+The full options interface for constructing a `ShapeStream`. See [ShapeStream and Shape class reference](/api/shape-stream) for documentation of every field.
+
+Key fields at a glance:
+
+| Field | Type | Required | Default |
+|---|---|---|---|
+| `url` | `string` | Yes | — |
+| `params` | `ExternalParamsRecord` | No | — |
+| `headers` | `ExternalHeadersRecord` | No | — |
+| `offset` | `Offset` | No | — |
+| `handle` | `string` | No | — |
+| `subscribe` | `boolean` | No | `true` |
+| `log` | `"full" \| "changes_only"` | No | `"full"` |
+| `liveSse` | `boolean` | No | — |
+| `signal` | `AbortSignal` | No | — |
+| `fetchClient` | `typeof fetch` | No | — |
+| `parser` | `Parser<T>` | No | — |
+| `columnMapper` | `ColumnMapper` | No | — |
+| `transformer` | `TransformFunction<T>` | No | — |
+| `backoffOptions` | `BackoffOptions` | No | `BackoffDefaults` |
+| `onError` | `ShapeStreamErrorHandler` | No | — |
+| `subsetMethod` | `"GET" \| "POST"` | No | `"GET"` |
+
+### `SubsetParams`
+
+Parameters for requesting a subset snapshot from within a shape.
+
+<ResponseField name="where" type="string">
+  Legacy string-format WHERE clause.
+</ResponseField>
+
+<ResponseField name="params" type="Record<string, string | bigint | number>">
+  Positional parameter values for the WHERE clause.
+</ResponseField>
+
+<ResponseField name="limit" type="number">
+  Maximum number of rows to return.
+</ResponseField>
+
+<ResponseField name="offset" type="number">
+  Number of rows to skip.
+</ResponseField>
+
+<ResponseField name="orderBy" type="string">
+  Legacy string-format ORDER BY clause.
+</ResponseField>
+
+<ResponseField name="whereExpr" type="SerializedExpression">
+  Structured WHERE expression (preferred over `where` when available). Allows the client to apply `columnMapper` encoding.
+</ResponseField>
+
+<ResponseField name="orderByExpr" type="SerializedOrderByClause[]">
+  Structured ORDER BY clauses (preferred over `orderBy` when available).
+</ResponseField>
+
+<ResponseField name="method" type='"GET" | "POST"'>
+  HTTP method override for this request. Overrides `subsetMethod` from `ShapeStreamOptions`.
+</ResponseField>
+
+### `BackoffOptions`
+
+<ResponseField name="initialDelay" type="number">
+  Initial retry delay in milliseconds. Default: `1000`.
+</ResponseField>
+
+<ResponseField name="maxDelay" type="number">
+  Maximum retry delay in milliseconds. Default: `32000`.
+</ResponseField>
+
+<ResponseField name="multiplier" type="number">
+  Delay multiplier. Default: `2`.
+</ResponseField>
+
+<ResponseField name="maxRetries" type="number">
+  Maximum retry count. Default: `Infinity`.
+</ResponseField>
+
+<ResponseField name="onFailedAttempt" type="() => void">
+  Optional callback invoked on each failed attempt.
+</ResponseField>
+
+---
+
+## Serialized expression types
+
+These types represent structured query expressions that can be compiled to SQL via `compileExpression` and `compileOrderBy`.
+
+### `SerializedExpression`
+
+```typescript
+type SerializedExpression =
+  | { type: 'ref'; column: string }               // column reference
+  | { type: 'val'; paramIndex: number }            // positional parameter ($1, $2, …)
+  | { type: 'func'; name: string; args: SerializedExpression[] }  // operator/function
+```
+
+### `SerializedOrderByClause`
+
+```typescript
+type SerializedOrderByClause = {
+  column: string
+  direction?: 'asc' | 'desc'   // defaults to 'asc'
+  nulls?: 'first' | 'last'
+}
+```
+
+---
+
+## Type guards
+
+### `isChangeMessage<T>(message)`
+
+Returns `true` when `message` is a `ChangeMessage<T>`. Narrows the `Message<T>` union.
+
+```typescript
+function isChangeMessage<T extends Row<unknown> = Row>(
+  message: Message<T>
+): message is ChangeMessage<T>
+```
+
+```typescript
+if (isChangeMessage<Todo>(msg)) {
+  // msg is ChangeMessage<Todo>
+  console.log(msg.headers.operation, msg.value.title)
+}
+```
+
+### `isControlMessage(message)`
+
+Returns `true` when `message` is a `ControlMessage`.
+
+```typescript
+function isControlMessage<T extends Row<unknown> = Row>(
+  message: Message<T>
+): message is ControlMessage
+```
+
+```typescript
+if (isControlMessage(msg)) {
+  // msg is ControlMessage
+  console.log(msg.headers.control)
+}
+```
+
+### `isVisibleInSnapshot(txid, snapshot)`
+
+Returns `true` when the transaction `txid` is committed and visible in the given snapshot. Use with `ChangeMessage.headers.txids` to determine whether a row change was part of the snapshot.
+
+```typescript
+function isVisibleInSnapshot(
+  txid: number | bigint | `${bigint}`,
+  snapshot: PostgresSnapshot | NormalizedPgSnapshot
+): boolean
+```
+
+**Visibility rules:**
+- `txid < xmin` → visible (committed before snapshot)
+- `txid < xmax AND txid NOT IN xip_list` → visible (committed during snapshot window)
+- `txid >= xmax OR txid IN xip_list` → not visible
+
+```typescript
+import { isVisibleInSnapshot } from '@electric-sql/client'
+
+if (isChangeMessage(msg) && msg.headers.txids) {
+  const visible = msg.headers.txids.every((txid) =>
+    isVisibleInSnapshot(txid, snapshot)
+  )
+}
+```
+
+---
+
+## Schema and column types
+
+These types describe the shape schema returned in `electric-schema` response headers.
+
+### `ColumnInfo`
+
+Union of all column descriptor types.
+
+```typescript
+type ColumnInfo =
+  | RegularColumn      // { type: string }
+  | VarcharColumn      // { type: 'varchar'; max_length?: number }
+  | BpcharColumn       // { type: 'bpchar'; length?: number }
+  | TimeColumn         // { type: 'time' | 'timetz' | 'timestamp' | 'timestamptz'; precision?: number }
+  | IntervalColumn     // { type: 'interval'; fields?: string }
+  | BitColumn          // { type: 'bit'; length: number }
+  | NumericColumn      // { type: 'numeric'; precision?: number; scale?: number }
+```
+
+All column types include `CommonColumnProps`:
+
+<ResponseField name="dims" type="number">
+  Number of array dimensions. Present only if the column is an array type.
+</ResponseField>
+
+<ResponseField name="not_null" type="boolean">
+  Present and `true` if the column has a `NOT NULL` constraint.
+</ResponseField>
+
+### `Schema`
+
+```typescript
+type Schema = { [columnName: string]: ColumnInfo }
+```
+
+---
+
+## Utility types
+
+### `GetExtensions<T>`
+
+Infers the `Extensions` type parameter from a `Row<Extensions>` type. Returns `never` if `T` is a plain `Row`.
+
+### `MaybePromise<T>`
+
+```typescript
+type MaybePromise<T> = T | Promise<T>
+```
+
+### `LogMode`
+
+```typescript
+type LogMode = 'changes_only' | 'full'
+```
+
+### `ShapeData<T>`
+
+```typescript
+type ShapeData<T extends Row<unknown> = Row> = Map<string, T>
+```
+
+The type of `Shape.currentValue` — a `Map` from row key to row data.
+
+### `ShapeChangedCallback<T>`
+
+```typescript
+type ShapeChangedCallback<T extends Row<unknown> = Row> = (data: {
+  value: ShapeData<T>
+  rows: T[]
+}) => void
+```
+
+The callback signature accepted by `Shape.subscribe`.

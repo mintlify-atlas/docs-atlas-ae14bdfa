@@ -1,0 +1,250 @@
+---
+title: "Auth and Security: Protecting Your Electric HTTP API"
+description: "Secure Electric behind a proxy, enforce per-tenant shape authorization, manage secrets, and safely disable authentication in local development."
+---
+
+Electric's HTTP API is intentionally public by default — there is no built-in authentication layer between the sync service and the network. This design keeps Electric simple and composable, but it means **you are responsible for protecting it**. This page explains the proxy pattern that every production Electric deployment should follow, how to enforce per-tenant data isolation with shape-scoped WHERE clauses, how the `secret` query parameter and `ELECTRIC_SECRET` env var work, and when it is safe to use `ELECTRIC_INSECURE=true`.
+
+<Warning>
+  Never expose Electric directly to the browser in production. Always place it behind a proxy — a server function, edge function, or API gateway — that handles authentication and injects credentials server-side.
+</Warning>
+
+## Why you need a proxy
+
+Electric exposes a single `/v1/shape` HTTP endpoint. Any client that can reach it can request any table. Without a proxy in front of Electric:
+
+- Any user could enumerate other users' data by crafting their own `where` clauses.
+- Your `SOURCE_SECRET` (used to authenticate Electric against Electric Cloud or a secured self-hosted instance) would have to be embedded in client-side code.
+- There is no place to enforce row-level access control.
+
+The correct topology is:
+
+```
+Browser / mobile client
+        │
+        ▼
+  Your proxy (server function, edge function, or API gateway)
+  ├── Authenticates the request (JWT, session cookie, API key, …)
+  ├── Injects source_id and secret from server-side env vars
+  ├── Overrides `table` and `where` to enforce tenant isolation
+  └── Forwards Electric protocol params (offset, handle, live, …)
+        │
+        ▼
+    Electric (/v1/shape)
+        │
+        ▼
+    Postgres
+```
+
+## The proxy pattern
+
+The proxy's job is to:
+
+1. Verify the incoming request (validate a JWT, session cookie, or other credential).
+2. Determine which tenant the user belongs to, and derive the appropriate WHERE clause.
+3. Forward only the Electric protocol query parameters (`offset`, `handle`, `live`, `cursor`, etc.) from the client — never let the client set `table`, `where`, or `secret`.
+4. Inject `source_id` and `secret` from environment variables.
+5. Stream the Electric response body back to the client, stripping `content-encoding` and `content-length` headers that `fetch` decompresses but does not remove.
+
+### Complete TypeScript proxy example
+
+The following is based on the [proxy-auth example](https://github.com/electric-sql/electric/tree/main/examples/proxy-auth) and the pattern described in `AGENTS.md`. It is a Next.js Route Handler, but the same logic works in any server-side runtime.
+
+```typescript
+// app/shape-proxy/route.ts  (Next.js App Router)
+import { ELECTRIC_PROTOCOL_QUERY_PARAMS } from "@electric-sql/client"
+
+export async function GET(request: Request) {
+  const url = new URL(request.url)
+
+  // Build the upstream Electric URL
+  const baseUrl = process.env.ELECTRIC_URL ?? `http://localhost:3000`
+  const originUrl = new URL(`/v1/shape`, baseUrl)
+
+  // Forward only Electric protocol params — never client-supplied table/where/secret
+  url.searchParams.forEach((value, key) => {
+    if (ELECTRIC_PROTOCOL_QUERY_PARAMS.includes(key)) {
+      originUrl.searchParams.set(key, value)
+    }
+  })
+
+  // The server always decides which table is exposed
+  originUrl.searchParams.set(`table`, `users`)
+
+  // Inject Electric Cloud credentials from env (never sent to client)
+  if (process.env.ELECTRIC_SOURCE_ID) {
+    originUrl.searchParams.set(`source_id`, process.env.ELECTRIC_SOURCE_ID)
+  }
+  if (process.env.ELECTRIC_SOURCE_SECRET) {
+    originUrl.searchParams.set(`secret`, process.env.ELECTRIC_SOURCE_SECRET)
+  }
+
+  // --- Authentication and authorization ---
+  // In a real app: verify a JWT or session token here.
+  // This example reads org_id from the Authorization header.
+  const orgId = request.headers.get(`authorization`)
+  if (!orgId) {
+    return new Response(`authorization header not found`, { status: 401 })
+  }
+
+  const user = { org_id: orgId, isAdmin: orgId === `admin` }
+
+  // Tenant isolation: restrict the shape to rows this user can access
+  if (!user.isAdmin) {
+    originUrl.searchParams.set(`where`, `"org_id" = ${user.org_id}`)
+  }
+
+  const response = await fetch(originUrl)
+
+  // fetch() decompresses the body but leaves content-encoding/content-length
+  // headers intact — remove them so the browser can decode correctly.
+  const headers = new Headers(response.headers)
+  headers.delete(`content-encoding`)
+  headers.delete(`content-length`)
+  headers.set(`Vary`, `Authorization`)
+
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  })
+}
+```
+
+Your client then points at the proxy, not at Electric directly:
+
+```typescript
+import { useShape } from "@electric-sql/react"
+
+function MyComponent() {
+  const { data } = useShape({
+    url: `/api/shape-proxy`,   // <-- your proxy endpoint
+    headers: {
+      Authorization: currentUser.orgId,
+    },
+  })
+  // …
+}
+```
+
+## Shape-scoped authorization
+
+The `where` query parameter on the Electric HTTP API is a PostgreSQL WHERE clause. When the proxy injects it server-side, users are physically restricted to rows that match the predicate — Electric never sends them data outside that filter.
+
+For multi-tenant applications, inject a tenant identifier as a positional parameter so user input is never interpolated unsafely:
+
+```typescript
+// TanStack Start server function pattern (from AGENTS.md)
+origin.searchParams.set('table', 'todos')
+origin.searchParams.set('where', `user_id = $1`)
+origin.searchParams.set('params', JSON.stringify({ 1: session.userId }))
+```
+
+Electric evaluates the WHERE clause against Postgres, so you can use any column available in the table — `org_id`, `user_id`, `tenant_id`, etc.
+
+<Note>
+  Shapes are immutable per subscription. If you need per-user shapes, create them in a factory function (e.g., a collection factory) rather than hard-coding a single shape at module level.
+</Note>
+
+## The `secret` parameter and `ELECTRIC_SECRET`
+
+When Electric is deployed with a `ELECTRIC_SECRET` environment variable set, every request to `/v1/shape` **must** include a matching `secret` query parameter. This is how self-hosted or Electric Cloud instances authenticate callers.
+
+| Where | Value |
+|---|---|
+| Electric server env var | `ELECTRIC_SECRET=<your-secret>` |
+| Shape request query param | `?secret=<your-secret>` |
+
+The proxy injects the secret server-side from `process.env.ELECTRIC_SOURCE_SECRET` (or equivalent). The browser never sees this value.
+
+<Warning>
+  Never expose `SOURCE_SECRET` to the browser. It is a server-side credential that grants unrestricted access to Electric. Commit it only to server-side environment variables or secrets managers.
+</Warning>
+
+## `ELECTRIC_INSECURE=true` for local development
+
+For local development where you do not want to set up secrets, set `ELECTRIC_INSECURE=true` on the Electric process. This disables the `secret` requirement and allows unauthenticated requests.
+
+```yaml
+# docker-compose.yml (local dev only)
+services:
+  electric:
+    image: electricsql/electric:canary
+    environment:
+      DATABASE_URL: postgresql://postgres:password@postgres:5432/electric?sslmode=disable
+      ELECTRIC_INSECURE: true
+    ports:
+      - "3000:3000"
+```
+
+<Warning>
+  `ELECTRIC_INSECURE=true` is **only** safe on a loopback interface or inside a private Docker network. Never set it on a publicly reachable host. In production, always configure `ELECTRIC_SECRET`.
+</Warning>
+
+## Gatekeeper auth pattern
+
+The [gatekeeper-auth example](https://github.com/electric-sql/electric/tree/main/examples/gatekeeper-auth) demonstrates an advanced pattern that moves authorization off the hot path.
+
+In the gatekeeper pattern there are two distinct steps:
+
+<Steps>
+  <Step title="Client requests a shape-scoped auth token">
+    The client POSTs its credentials to a **gatekeeper endpoint** on your API. The gatekeeper verifies the user, runs any expensive authorization logic (database queries, policy lookups), and returns a short-lived JWT whose claims include the exact shape definition the user is allowed to access.
+
+    ```bash
+    curl -sX POST "https://api.example.com/gatekeeper/items"
+    # Returns:
+    # {
+    #   "headers": { "Authorization": "Bearer <token>" },
+    #   "url": "https://api.example.com/proxy/v1/shape",
+    #   "table": "items"
+    # }
+    ```
+  </Step>
+  <Step title="Client streams the shape through an authorizing proxy">
+    The client uses the returned `url` and `headers` for all subsequent Electric requests. A lightweight **proxy endpoint** validates the JWT and checks that the shape parameters in the request match the shape claims in the token. Because the authorization decision was already made at token-issuance time, the proxy does minimal work on every live-polling request.
+
+    ```typescript
+    // Client code using the Electric TypeScript client
+    import { FetchError, ShapeStream } from "@electric-sql/client"
+
+    async function fetchConfig() {
+      const resp = await fetch(`/gatekeeper/items`, { method: `POST` })
+      return await resp.json()
+    }
+
+    const config = await fetchConfig()
+    const stream = new ShapeStream({
+      ...config,
+      onError: async (error) => {
+        if (error instanceof FetchError && (error.status === 401 || error.status === 403)) {
+          // Token expired — re-authenticate transparently
+          return await fetchConfig()
+        }
+      },
+    })
+    ```
+  </Step>
+</Steps>
+
+This pattern is particularly useful when you want to place your authorizing proxy at the edge (e.g., a Supabase Edge Function or Cloudflare Worker) in front of a CDN, because the edge function can validate a token cheaply without needing to call your main database.
+
+## Security checklist
+
+<AccordionGroup>
+  <Accordion title="Never expose Electric directly from production">
+    Electric's `/v1/shape` endpoint has no built-in authentication. Always put it behind a server function, edge function, or reverse proxy.
+  </Accordion>
+  <Accordion title="Never let the client set table, where, or secret">
+    Only forward Electric protocol params (`offset`, `handle`, `live`, `cursor`, `replica`, `columns`) from the client. Set `table`, `where`, `source_id`, and `secret` exclusively in your server-side proxy.
+  </Accordion>
+  <Accordion title="Inject SOURCE_SECRET server-side only">
+    Keep `ELECTRIC_SOURCE_SECRET` in your server-side environment or secrets manager. It must never appear in client-side JavaScript bundles or browser network requests.
+  </Accordion>
+  <Accordion title="Use ELECTRIC_INSECURE only on loopback">
+    `ELECTRIC_INSECURE=true` disables all secret checking. Only use it during local development on `localhost` or inside a private Docker network.
+  </Accordion>
+  <Accordion title="Restrict the LiveDashboard port">
+    If you enable `ELECTRIC_LIVE_DASHBOARD_PORT`, the dashboard is completely unauthenticated. Restrict access with firewall rules or network policies — never expose it to the public internet.
+  </Accordion>
+</AccordionGroup>

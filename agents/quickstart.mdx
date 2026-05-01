@@ -1,0 +1,193 @@
+---
+title: "Set up the Electric Agents development environment"
+description: "Six-step guide to running the Electric Agents dev environment: install deps, start Postgres and Electric, build all packages, and launch the UI dashboard."
+---
+
+This guide walks you through starting the Electric Agents development environment from a fresh checkout. You will install dependencies, bring up the backing services (Postgres, Electric, Jaeger), build each package in the correct order, start the server processes, and open the monitoring dashboard — then write a minimal entity to verify everything is working.
+
+## Prerequisites
+
+- **Docker Desktop** running (provides Postgres, Electric, and Jaeger)
+- **Node.js** and **pnpm** — check `.tool-versions` for exact versions
+- **`ANTHROPIC_API_KEY`** — set in a `.env` file at the project root. Both server entrypoints call `process.loadEnvFile()` on startup, so always run them from the project root.
+
+<Note>
+All commands below assume you are in the **project root**. The `pnpm dev` commands use `tsdown --watch`, so they perform an initial build and then watch for changes.
+</Note>
+
+## Steps
+
+<Steps>
+
+### Install dependencies and build the TypeScript client
+
+In a fresh checkout, workspace packages have no `dist/` directories. Agent packages depend on `@electric-sql/client` at runtime, so build it first.
+
+```bash
+pnpm install
+pnpm -C packages/typescript-client build
+```
+
+### Start backing services
+
+Bring up Postgres, Electric, and Jaeger with a single Docker Compose command.
+
+```bash
+docker compose -f packages/agents-server/docker-compose.dev.yml up -d
+```
+
+Services will be available at:
+
+| Service | Address |
+|---|---|
+| PostgreSQL | `localhost:5432` (user: `electric_agents`, pass: `electric_agents`) |
+| Electric API | `http://localhost:3060` |
+| Jaeger UI | `http://localhost:16686` |
+
+### Build agents-runtime
+
+`agents-server` and `agents` both import from `agents-runtime`, so it must be built first. Wait for the **"Build complete"** message before moving on.
+
+```bash
+pnpm -C packages/agents-runtime dev
+```
+
+### Build agents-server and agents in parallel
+
+Once the runtime is ready, start these two watchers in separate terminals. Wait for both "Build complete" messages before step 5.
+
+<CodeGroup>
+```bash Terminal 2 — agents-server
+pnpm -C packages/agents-server dev
+```
+
+```bash Terminal 3 — agents
+pnpm -C packages/agents dev
+```
+</CodeGroup>
+
+### Start the server processes
+
+Run both entrypoints from the **project root** so they pick up the root `.env` file.
+
+<CodeGroup>
+```bash Terminal 4 — agents-server
+DATABASE_URL=postgresql://electric_agents:electric_agents@localhost:5432/electric_agents \
+  ELECTRIC_AGENTS_ELECTRIC_URL=http://localhost:3060 \
+  ELECTRIC_INSECURE=true \
+  node packages/agents-server/dist/entrypoint.js
+```
+
+```bash Terminal 5 — built-in agents (Horton + Worker)
+ELECTRIC_AGENTS_SERVER_URL=http://localhost:4437 \
+  node packages/agents/dist/entrypoint.js
+```
+</CodeGroup>
+
+The agents-server starts on `http://localhost:4437` with an embedded durable streams server. The built-in agents server starts on `http://localhost:4448` and auto-registers the Horton and Worker entity types.
+
+### Start the UI dashboard
+
+```bash
+pnpm -C packages/agents-server-ui dev
+```
+
+Vite starts with HMR — changes appear instantly. Open the dashboard at `http://localhost:5173` to inspect entities, streams, and wake history.
+
+</Steps>
+
+## Minimal entity example
+
+With all services running, you can define your first entity. The example below creates a simple durable assistant that initialises its status on first wake and runs an LLM on every subsequent message.
+
+```typescript
+import http from 'node:http'
+import { z } from 'zod'
+import { createRuntimeHandler, defineEntity } from '@electric-ax/agents-runtime'
+
+defineEntity(`assistant`, {
+  description: `Simple durable chat assistant`,
+
+  state: {
+    status: {
+      schema: z.object({
+        key: z.string(),
+        value: z.enum([`idle`, `working`]),
+      }),
+      type: `status`,
+      primaryKey: `key`,
+    },
+  },
+
+  async handler(ctx) {
+    if (!ctx.db.collections.status.get(`current`)) {
+      ctx.db.actions.status_insert({
+        row: { key: `current`, value: `idle` },
+      })
+    }
+
+    ctx.useAgent({
+      systemPrompt: `You are a helpful assistant.`,
+      model: `claude-sonnet-4-5-20250929`,
+      tools: [...ctx.electricTools],
+    })
+
+    await ctx.agent.run()
+  },
+})
+
+const runtime = createRuntimeHandler({
+  baseUrl: `http://127.0.0.1:4437`,
+  serveEndpoint: `http://127.0.0.1:3000/webhook`,
+})
+
+await runtime.registerTypes()
+
+const server = http.createServer(async (req, res) => {
+  if (req.url === `/webhook` && req.method === `POST`) {
+    await runtime.onEnter(req, res)
+    return
+  }
+  res.writeHead(404)
+  res.end()
+})
+
+server.listen(3000, `127.0.0.1`)
+```
+
+<Tip>
+`runtime.registerTypes()` registers all entity types declared with `defineEntity` with the agents-server. Call it once at startup, before any entities are spawned.
+</Tip>
+
+## Teardown
+
+```bash
+# Stop services, keep Postgres volume
+docker compose -f packages/agents-server/docker-compose.dev.yml down
+
+# Stop services and remove volumes (clears all state)
+docker compose -f packages/agents-server/docker-compose.dev.yml down -v
+```
+
+## Environment variable reference
+
+### agents-server
+
+| Variable | Default | Description |
+|---|---|---|
+| `DATABASE_URL` | — | Postgres connection URL (required) |
+| `ELECTRIC_AGENTS_ELECTRIC_URL` | — | Electric sync service URL |
+| `ELECTRIC_AGENTS_HOST` | `0.0.0.0` | Bind address |
+| `ELECTRIC_AGENTS_PORT` | `4437` | Server port |
+| `ELECTRIC_AGENTS_BASE_URL` | — | Public webhook base URL |
+| `ELECTRIC_AGENTS_STREAMS_DATA_DIR` | — | Local streams data directory |
+| `ELECTRIC_AGENTS_DURABLE_STREAMS_URL` | — | External durable streams URL (omit to use embedded) |
+
+### agents (built-in)
+
+| Variable | Default | Description |
+|---|---|---|
+| `ELECTRIC_AGENTS_SERVER_URL` | — | agents-server URL (required) |
+| `ANTHROPIC_API_KEY` | — | Claude API key (required) |
+| `ELECTRIC_AGENTS_BUILTIN_HOST` | `127.0.0.1` | Bind address |
+| `ELECTRIC_AGENTS_BUILTIN_PORT` | `4448` | Server port |

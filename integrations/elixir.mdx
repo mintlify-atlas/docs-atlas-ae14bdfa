@@ -1,0 +1,238 @@
+---
+title: "Elixir client for Electric: stream Postgres shapes"
+description: "Sync Postgres shapes into Elixir apps with electric_client. Covers mix.exs install, streaming, WHERE filters, Ecto typed structs, and single-poll API."
+---
+
+The `electric_client` Hex package lets Elixir applications subscribe to Electric [shapes](https://electric-sql.com/docs/guides/shapes) — filtered, live subsets of a Postgres table. Rather than polling a database or wiring up your own change-data-capture pipeline, you open a stream and iterate over insert, update, and delete messages as they happen. This page covers installation, basic streaming, filtering with `WHERE` clauses, Ecto integration for typed structs, and the single-poll API for explicit request-response control.
+
+## Installation
+
+Add `electric_client` to your `mix.exs` dependencies:
+
+```elixir
+def deps do
+  [
+    {:electric_client, "~> 0.1.0"}
+  ]
+end
+```
+
+Then fetch the dependency:
+
+```sh
+mix deps.get
+```
+
+## Configuration
+
+The client needs to reach your Electric instance. Set these environment variables (or configure them in `config/runtime.exs`):
+
+| Variable | Description |
+|---|---|
+| `DATABASE_URL` | Postgres connection string (used by tests) |
+| `ELECTRIC_URL` | Base URL of your Electric service, e.g. `http://localhost:3000` |
+
+## Basic usage
+
+<Steps>
+  <Step title="Create a client">
+    Pass `base_url` pointing at your Electric service. Electric appends the standard `/v1/shape` path automatically.
+
+    ```elixir
+    {:ok, client} = Electric.Client.new(base_url: "http://localhost:3000")
+    ```
+
+    To use a custom proxy path (e.g. when Electric sits behind an auth proxy):
+
+    ```elixir
+    {:ok, client} = Electric.Client.new(
+      endpoint: "https://my-server.example.com/electric/shape/proxy"
+    )
+    ```
+  </Step>
+
+  <Step title="Open a stream and iterate">
+    Pass a table name or a `ShapeDefinition` to `Electric.Client.stream/2`. The function returns an `Enumerable` that yields messages indefinitely as Postgres changes arrive.
+
+    ```elixir
+    stream = Electric.Client.stream(client, "foo")
+
+    for msg <- stream do
+      IO.inspect(msg, pretty: true, syntax_colors: IO.ANSI.syntax_colors())
+    end
+    ```
+  </Step>
+
+  <Step title="Write to Postgres and watch changes sync">
+    In a separate terminal, connect to Postgres and insert rows:
+
+    ```sql
+    INSERT INTO foo (name, value) VALUES
+        ('josevalim', 4545),
+        ('eksperimental', 966),
+        ('lexmag', 677);
+
+    UPDATE foo SET value = value + 1;
+    ```
+
+    Each change appears as a message in your Elixir process.
+  </Step>
+</Steps>
+
+## Filtering with WHERE clauses
+
+Subscribe to a subset of rows by passing a `where` option to `ShapeDefinition.new/2`:
+
+```elixir
+{:ok, client} = Electric.Client.new(base_url: "http://localhost:3000")
+
+{:ok, shape} = Electric.Client.ShapeDefinition.new("foo", where: "name ILIKE 'a%'")
+
+stream = Electric.Client.stream(client, shape)
+
+for msg <- stream do
+  # Only rows where name starts with 'a'
+  IO.inspect(msg)
+end
+```
+
+You can also use the convenience shortcut:
+
+```elixir
+{:ok, shape} = Electric.Client.shape("foo", where: "completed = false")
+stream = Electric.Client.stream(client, shape)
+```
+
+## Ecto integration
+
+If [Ecto](https://hexdocs.pm/ecto) is installed, you can define shapes using Ecto queries and receive fully typed structs as message values.
+
+<Steps>
+  <Step title="Define an Ecto schema">
+    ```elixir
+    defmodule MyApp.Todo do
+      use Ecto.Schema
+
+      schema "todos" do
+        field :title, :string
+        field :completed, :boolean
+      end
+    end
+    ```
+  </Step>
+
+  <Step title="Build a shape from an Ecto query">
+    ```elixir
+    import Ecto.Query, only: [from: 2]
+
+    {:ok, client} = Electric.Client.new(base_url: "http://localhost:3000")
+
+    stream =
+      Electric.Client.stream(
+        client,
+        from(t in MyApp.Todo, where: t.completed == false),
+        replica: :full
+      )
+
+    for %{headers: %{operation: operation}, value: value} <- stream do
+      # value is a %MyApp.Todo{} struct
+      IO.inspect([{operation, value}])
+    end
+    ```
+
+    <Note>
+    Set `replica: :full` when using Ecto. The default `replica: :default` only sends changed columns on updates, which produces partial structs.
+    </Note>
+  </Step>
+
+  <Step title="Use a changeset to filter columns">
+    Pass a changeset (or a 1-arity function returning a changeset) to `Electric.Client.shape!/1`. The columns included in the changeset's validations become the synced column subset.
+
+    ```elixir
+    # Only sync :id and :title
+    shape = Electric.Client.shape!(&MyApp.Todo.changeset/1)
+    stream = Electric.Client.stream(client, shape)
+    ```
+  </Step>
+</Steps>
+
+### Column subsets with Ecto select
+
+You can also restrict columns using `Ecto.Query.select/3`:
+
+```elixir
+Electric.Client.shape!(
+  from(t in MyApp.Todo, where: t.completed == false, select: [:id, :title])
+)
+```
+
+Supported select forms:
+
+- `select(Todo, [t], [:id, :name])`
+- `select(Todo, [t], [t.id, t.name])`
+- `select(Todo, [t], {t.id, t.name})`
+- `select(Todo, [t], struct(t, [:id, :name]))`
+- `select(Todo, [t], map(t, [:id, :name]))`
+
+## Single-poll API
+
+For explicit request-response semantics — rate limiting, batching, or integration with an existing supervision tree — use `Electric.Client.poll/4` instead of `stream/3`.
+
+```elixir
+# Create initial state
+state = Electric.Client.ShapeState.new()
+
+# First poll: non-live request that fetches the initial snapshot
+{:ok, messages, state} = Electric.Client.poll(client, "items", state, replica: :full)
+Enum.each(messages, &process_message/1)
+
+# Subsequent polls: long-poll requests that block until changes arrive
+{:ok, messages, state} = Electric.Client.poll(client, "items", state, replica: :full)
+```
+
+`poll/4` returns one of:
+
+| Result | Meaning |
+|---|---|
+| `{:ok, messages, new_state}` | Messages received. Pass `new_state` to the next poll. |
+| `{:must_refetch, messages, new_state}` | Shape was reset (HTTP 409). Clear local state and re-process. |
+| `{:error, error}` | Request failed. |
+
+## Custom HTTP options
+
+Pass `fetch` options to control timeouts and add request headers:
+
+```elixir
+{:ok, client} = Electric.Client.new(
+  base_url: "http://localhost:3000",
+  fetch: {Electric.Client.Fetch.HTTP,
+    timeout: :infinity,
+    headers: [{"authorization", "Bearer some-token-here"}]
+  }
+)
+```
+
+## Running tests
+
+Set the `DATABASE_URL` and `ELECTRIC_URL` environment variables, then run:
+
+```sh
+mix test
+```
+
+You can also configure defaults in `config/runtime.exs` for local development.
+
+## API reference
+
+See [hexdocs.pm/electric_client](https://hexdocs.pm/electric_client) for the complete API reference, including all options for `Electric.Client.new/1`, `stream/3`, `poll/4`, and the `ValueMapper` behaviour for custom type conversion.
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="React integration" icon="atom" href="/integrations/react">
+    Sync shapes into React components with the useShape hook.
+  </Card>
+  <Card title="Shapes guide" icon="filter" href="https://electric-sql.com/docs/guides/shapes">
+    Learn how shapes define partial replication from Postgres.
+  </Card>
+</CardGroup>

@@ -1,0 +1,148 @@
+---
+title: "Electric HTTP API: request model and response format"
+description: "Electric exposes a single HTTP endpoint for real-time Postgres sync. Learn how requests, responses, and long-polling work together to stream shape data."
+---
+
+The Electric HTTP API is the core sync interface for Electric, the real-time Postgres sync engine. This page explains the request/response model, how clients progress from an initial snapshot to live incremental updates, the response message format and headers, and how Electric's cache-friendly responses integrate with CDNs.
+
+## Base URL
+
+Electric listens on port `3000` by default. When running locally:
+
+```
+http://localhost:3000
+```
+
+When using Electric Cloud, use the URL provided in your dashboard.
+
+## Single endpoint
+
+The entire API consists of one endpoint:
+
+```
+GET /v1/shape
+```
+
+You define what data to sync using query parameters — primarily `table`, `where`, and `columns`. The same endpoint serves both the initial data snapshot and real-time incremental updates.
+
+## Authentication
+
+If `ELECTRIC_SECRET` is set on the sync service, you must pass the secret as a query parameter on every request:
+
+```
+?secret=<your-secret>
+```
+
+Requests without a valid secret return `400 Bad Request`. During local development you can set `ELECTRIC_INSECURE=true` to disable the secret requirement entirely.
+
+<Warning>
+  Never use `ELECTRIC_INSECURE=true` in production. Always configure
+  `ELECTRIC_SECRET` and keep it out of client-side code. In production, proxy
+  requests server-side so the secret is never exposed to the browser.
+</Warning>
+
+## Request/response cycle
+
+Syncing a shape is a two-phase process: first you receive a snapshot of all existing rows, then you poll for incremental changes.
+
+### Phase 1 — initial snapshot
+
+Start with `offset=-1` to request the shape from the beginning:
+
+```bash
+curl -i 'http://localhost:3000/v1/shape?table=issues&offset=-1'
+```
+
+Electric responds with a stream of `insert` messages — one per row — followed by a final `up-to-date` control message. The response also includes the `electric-handle` and `electric-offset` headers. You must save both values before polling for updates.
+
+### Phase 2 — incremental polling
+
+Once you are up-to-date, resume from the last offset you received. Pass the handle so Electric knows which shape stream you are continuing:
+
+```bash
+curl -i 'http://localhost:3000/v1/shape?table=issues&handle=3833821-1721812114261&offset=26800584_4'
+```
+
+If no new data has arrived, Electric returns immediately with the current offset. To receive changes as they happen without repeatedly short-polling, add `live=true` to hold the connection open until new data is available (long polling).
+
+```bash
+curl -i 'http://localhost:3000/v1/shape?table=issues&handle=3833821-1721812114261&offset=26800584_4&live=true'
+```
+
+## Response format
+
+The response body is a JSON array. Each element is a message object with a `headers` field. Messages are either **change operations** or **control messages**.
+
+### Change messages
+
+Change messages carry row data from your Postgres table. The `headers.operation` field is `insert`, `update`, or `delete`.
+
+```json
+[
+  {
+    "headers": { "operation": "insert" },
+    "key": "issues/1",
+    "value": { "id": "1", "title": "Fix the bug", "status": "backlog" }
+  },
+  {
+    "headers": { "operation": "update" },
+    "key": "issues/2",
+    "value": { "id": "2", "status": "done" }
+  }
+]
+```
+
+For `update` messages, only the changed columns are included in `value` by default (plus the primary key). For `delete` messages, only the primary key is included. Set `replica=full` to receive the complete row for every operation.
+
+### Control messages
+
+Control messages carry instructions for the client rather than row data. They have no `key` or `value`.
+
+| `headers.control` | Meaning |
+|---|---|
+| `up-to-date` | You have received all data the server knows about. Safe to apply/render. |
+| `must-refetch` | The shape has been invalidated. Discard local data and re-sync from `offset=-1`. |
+
+## Response headers
+
+Every response includes headers that you use to drive subsequent requests.
+
+<ResponseField name="electric-handle" type="string">
+  The shape handle. Provide this as the `handle` query parameter on every
+  request where `offset` is not `-1`.
+
+  Example: `3833821-1721812114261`
+</ResponseField>
+
+<ResponseField name="electric-offset" type="string">
+  The latest offset in the batch you just received. Use this as the `offset`
+  query parameter in your next request.
+
+  Example: `26800584_4`
+</ResponseField>
+
+<ResponseField name="electric-schema" type="string">
+  A JSON string mapping column names to their Postgres type metadata. Only
+  present on non-live responses. Use this to understand column types, array
+  dimensions, and type-specific properties such as `max_length` for `VARCHAR`.
+
+  Example: `{"id":{"type":"int4","dimensions":0},"title":{"type":"text","dimensions":0}}`
+</ResponseField>
+
+<ResponseField name="electric-up-to-date" type="string">
+  When present, indicates the response ends with an `up-to-date` control
+  message. The client can safely apply all accumulated messages.
+</ResponseField>
+
+<ResponseField name="electric-cursor" type="string">
+  A cursor value to pass as the `cursor` parameter on the next live-mode
+  request. Helps avoid inconsistent request coalescing with some CDNs.
+</ResponseField>
+
+## CDN compatibility
+
+Electric responses include `Cache-Control` headers such as `public, max-age=60, stale-while-revalidate=300`. This means responses for a given shape, handle, and offset combination are cacheable and can be served from a CDN, enabling fan-out to millions of clients without every request hitting Electric directly.
+
+Live requests (`live=true`) are not cached, but the initial snapshot and historical incremental chunks are fully CDN-compatible.
+
+The `etag` header is set in the format `{shape_handle}:{start_offset}:{end_offset}`, which supports efficient conditional requests with `If-None-Match`.

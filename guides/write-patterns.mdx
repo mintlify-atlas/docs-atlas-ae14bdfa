@@ -1,0 +1,281 @@
+---
+title: "Write Patterns: Sending Data Back to Your Postgres"
+description: "Electric is read-path only. This guide covers the four write patterns: online writes, optimistic UI, the txid handshake, and through-the-database sync."
+---
+
+Electric is a **read-path** sync engine: it streams data out of Postgres to clients, but it does not accept write mutations. Every write your application makes must go through your own API, which then writes to Postgres. Electric picks up the change through logical replication and streams it back to connected clients automatically. This page covers four patterns for handling that write path, from the simplest online-only approach through to fully local-first sync with an embedded database.
+
+<Note>
+  The full working code for all four patterns is in the [`examples/write-patterns`](https://github.com/electric-sql/electric/tree/main/examples/write-patterns) directory of the Electric repository.
+</Note>
+
+## How the write path works
+
+The fundamental flow is always:
+
+```
+Client UI
+   │
+   ├──► Your API  ──► Postgres
+   │                      │
+   │◄──────────────────── Electric (logical replication stream)
+```
+
+1. The user performs an action in the UI.
+2. Your client calls your API.
+3. Your API writes to Postgres and returns a response.
+4. Electric detects the change via Postgres logical replication.
+5. Electric streams the change back to the client's shape subscription.
+
+The four patterns described below differ in *how the client handles steps 1–5* — specifically, whether it shows any local state before the round-trip completes, and how it knows the round-trip is done.
+
+---
+
+## Pattern 1: Online writes
+
+The simplest pattern. The client sends a write to the API and waits for Electric to stream the result back before updating the UI. No local state is applied; if the user is offline, the write fails.
+
+```typescript
+import { useShape } from "@electric-sql/react"
+
+const { data } = useShape<Todo>({
+  url: TODOS_URL,
+  parser: {
+    timestamptz: (value: string) => new Date(value),
+  },
+})
+
+async function createTodo(title: string) {
+  await fetch(`/todos`, {
+    method: `POST`,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id: crypto.randomUUID(), title, completed: false }),
+  })
+  // Electric will stream the new row back — no local state needed
+}
+```
+
+**When to use it:** Internal tools, admin panels, or any context where offline support is not required and simplicity is more valuable than responsiveness.
+
+---
+
+## Pattern 2: Optimistic UI
+
+Extend Pattern 1 by applying a local optimistic update immediately, then dropping it once the write syncs back through Electric.
+
+React's built-in `useOptimistic` hook (React 19+) is a natural fit. The key difference from typical optimistic UI examples is that you **wait for the Electric sync as well as the API response** before resolving the transition — this prevents the UI from flickering when it switches from optimistic to synced state.
+
+```typescript
+import { useOptimistic, useTransition } from "react"
+import { matchBy, matchStream } from "@electric-sql/experimental"
+import { useShape } from "@electric-sql/react"
+
+const { data, stream } = useShape<Todo>({ url: TODOS_URL })
+
+const [todos, addOptimisticState] = useOptimistic(
+  data ?? [],
+  (synced: Todo[], { operation, value }: Write) => {
+    switch (operation) {
+      case `insert`: return [...synced, value as Todo]
+      case `update`: return synced.map((t) => t.id === value.id ? { ...t, ...value } : t)
+      case `delete`: return synced.filter((t) => t.id !== value.id)
+    }
+  }
+)
+
+const [isPending, startTransition] = useTransition()
+
+async function createTodo(title: string) {
+  const newTodo = { id: crypto.randomUUID(), title, completed: false }
+
+  startTransition(async () => {
+    addOptimisticState({ operation: `insert`, value: newTodo })
+
+    // Wait for both the API write AND the change syncing back through Electric
+    await Promise.all([
+      fetch(`/todos`, { method: `POST`, body: JSON.stringify(newTodo) }),
+      matchStream(stream, [`insert`], matchBy(`id`, newTodo.id)),
+    ])
+  })
+}
+```
+
+**When to use it:** Any app where you want instant UI feedback without adding a persistence layer. The optimistic state lives only in React component memory, so it is lost on page reload.
+
+---
+
+## Pattern 3: Shared, persistent optimistic state
+
+Extend Pattern 2 by storing optimistic writes in a shared, persistent store (e.g., `localStorage` via Valtio) so that:
+
+- Multiple components can read the same pending state.
+- Optimistic writes survive page reloads until they sync back.
+
+```typescript
+import { subscribe } from "valtio"
+import { proxyMap } from "valtio/utils"
+import { matchBy, matchStream } from "@electric-sql/experimental"
+
+const KEY = `my-app/pending-writes`
+
+// Hydrate from localStorage on startup
+const optimisticState = proxyMap<string, LocalWrite>(
+  JSON.parse(localStorage.getItem(KEY) || `[]`)
+)
+
+// Persist every change
+subscribe(optimisticState, () => {
+  localStorage.setItem(KEY, JSON.stringify([...optimisticState]))
+})
+
+async function createTodo(title: string) {
+  const writeId = crypto.randomUUID()
+  const todo = { id: crypto.randomUUID(), title, completed: false }
+
+  // 1. Add to local store immediately
+  optimisticState.set(writeId, { id: writeId, operation: `insert`, value: todo })
+
+  // 2. Send to API and await sync back
+  await Promise.all([
+    sendRequest(`/todos`, `POST`, { ...todo, write_id: writeId }),
+    matchStream(stream, [`insert`], matchBy(`write_id`, writeId)),
+  ])
+
+  // 3. Remove from local store once synced
+  optimisticState.delete(writeId)
+}
+```
+
+<Tip>
+  Include a `write_id` column in your Postgres table and write it from the API. Electric will stream it back in the change message, allowing `matchStream` to match the exact write rather than just any insert of the same `id`.
+</Tip>
+
+**When to use it:** Apps where offline writes must survive a page reload, or where multiple components must share the same pending state.
+
+---
+
+## Pattern 4: The txid handshake
+
+When you use a framework like TanStack DB that manages its own collection lifecycle (with `onInsert`/`onUpdate`/`onDelete` handlers), you need a reliable way to tell the collection when a write has arrived back from Postgres so it can drop its optimistic state.
+
+Electric supports this via the **txid handshake**:
+
+1. Your API writes to Postgres and returns the transaction ID (`txid`).
+2. The client passes `txid` to the collection utility so it knows exactly which transaction to wait for on the Electric stream.
+3. Once that transaction arrives, the collection drops the optimistic record.
+
+### Getting the txid in your API
+
+After executing your write, query the current transaction ID before committing:
+
+```sql
+SELECT pg_current_xact_id()::xid::text AS txid
+```
+
+In a Node.js API using `pg`:
+
+```typescript
+app.post(`/todos`, async (req, res) => {
+  const { id, title } = req.body
+  const client = await pool.connect()
+
+  try {
+    await client.query(`BEGIN`)
+    await client.query(
+      `INSERT INTO todos (id, title, completed) VALUES ($1, $2, false)`,
+      [id, title]
+    )
+    const { rows } = await client.query(
+      `SELECT pg_current_xact_id()::xid::text AS txid`
+    )
+    await client.query(`COMMIT`)
+
+    // Return txid to the client
+    res.json({ txid: rows[0].txid })
+  } finally {
+    client.release()
+  }
+})
+```
+
+### Using txid with TanStack DB
+
+```typescript
+import { createCollection } from "@tanstack/react-db"
+import { electricCollectionOptions } from "@tanstack/electric-db-collection"
+
+export const todoCollection = createCollection(
+  electricCollectionOptions({
+    id: "todos",
+    schema: todoSchema,
+    getKey: (row) => row.id,
+    shapeOptions: { url: `/api/todos` },
+
+    onInsert: async ({ transaction }) => {
+      const newTodo = transaction.mutations[0].modified
+
+      // Write to Postgres and get back the txid
+      const { txid } = await fetch(`/api/todos`, {
+        method: `POST`,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(newTodo),
+      }).then((r) => r.json())
+
+      // Return txid so the collection can await it on the Electric stream
+      return { txid }
+    },
+  })
+)
+```
+
+The collection internally calls `awaitTxId(txid)` on the Electric shape stream. When the transaction with that ID arrives, the collection drops its optimistic record and shows the server-confirmed data.
+
+<Note>
+  The txid handshake is required to prevent UI flicker. Without it, the collection does not know when the optimistic record has been superseded by the synced record, and the UI briefly shows duplicate items or flashes between states.
+</Note>
+
+### Awaiting txid for multi-collection writes
+
+If a single API call writes to multiple tables, you can await the same `txid` on all affected collections:
+
+```typescript
+const bootstrapTodoListAction = createOptimisticAction({
+  onMutate: (listId, itemText) => {
+    listCollection.insert({ id: listId })
+    todoCollection.insert({ id: crypto.randomUUID(), text: itemText, listId })
+  },
+  mutationFn: async (listId, itemText) => {
+    const { txid } = await api.todos.bootstrapTodoList({ listId, itemText })
+
+    await Promise.all([
+      listCollection.utils.awaitTxId(txid),
+      todoCollection.utils.awaitTxId(txid),
+    ])
+  },
+})
+```
+
+---
+
+## Pattern summary
+
+<CardGroup cols={2}>
+  <Card title="Online writes" icon="wifi">
+    Write to API, wait for Electric sync. Simple, no local state. Requires online connectivity.
+  </Card>
+  <Card title="Optimistic UI" icon="bolt">
+    Apply local state immediately, drop it when the sync arrives. Best for single-component writes.
+  </Card>
+  <Card title="Shared persistent state" icon="database">
+    Store pending writes in `localStorage`. Survives page reload. Good for multi-component apps.
+  </Card>
+  <Card title="txid handshake" icon="arrows-rotate">
+    API returns Postgres txid; client awaits it on the Electric stream. Required for TanStack DB collections.
+  </Card>
+</CardGroup>
+
+## Further reading
+
+- Full working examples: [`examples/write-patterns`](https://github.com/electric-sql/electric/tree/main/examples/write-patterns)
+- TanStack DB electric collection: `@tanstack/electric-db-collection`
+- `matchStream` and `matchBy` utilities: `@electric-sql/experimental`

@@ -1,0 +1,118 @@
+---
+title: "How Electric works: Postgres sync engine architecture"
+description: "A deep dive into Electric's architecture: WAL replication, per-shape logs, CDN-scale fan-out, and the read-path-only data flow from Postgres to clients."
+---
+
+Electric is a read-path sync engine that sits between your Postgres database and your clients. It tails the Postgres Write-Ahead Log (WAL), materializes changes into per-shape append-only logs, and delivers those logs over a cacheable HTTP API. This page traces data from a Postgres `INSERT` all the way to a browser tab, explaining each subsystem along the way.
+
+## High-level data flow
+
+```
+Application API
+      │
+      ▼ (write)
+   Postgres  ◄──── WAL replication ────► Electric sync service
+                                               │
+                                          Shape logs
+                                               │
+                                         HTTP responses
+                                               │
+                           ┌──────────────────┴──────────────────┐
+                         CDN                                   clients
+                    (optional cache)                  (browsers, servers, agents)
+```
+
+Writes **never** pass through Electric. Your application writes directly to Postgres via its own API (REST, GraphQL, tRPC, etc.). Electric only reads — it watches Postgres for changes and streams them outward.
+
+## WAL replication
+
+Electric connects to Postgres using **logical replication**. Postgres must be configured with `wal_level = logical`, and the Electric user must hold the `REPLICATION` role.
+
+When a transaction commits in Postgres, Postgres appends the changes to the WAL and notifies any logical replication subscribers. Electric's `ReplicationClient` receives these change events as a stream of `TransactionFragment` objects. The `ShapeLogCollector` processes each incoming transaction and routes changes to the matching shape logs.
+
+<Note>
+Electric requires Postgres 14 or later. You enable logical replication once, then Electric handles the subscription lifecycle automatically.
+</Note>
+
+## Shape logs
+
+For each active Shape (defined by a `table`, optional `where`, and optional `columns`), Electric maintains a **per-shape append-only log** stored in the `ShapeCache`. A shape log entry is an operation (`insert`, `update`, or `delete`) tagged with a `LogOffset`.
+
+A `LogOffset` uniquely identifies an operation within the log. It encodes two components:
+
+- `tx_offset` — the transaction's position in the WAL (a 64-bit integer derived from the LSN).
+- `op_offset` — the operation's position within that transaction.
+
+On the wire, offsets are serialized as `tx_offset_op_offset`, for example `26800584_4`.
+
+When a client first subscribes with `offset=-1`, Electric queries the current Postgres snapshot, streams all matching rows as `insert` operations (the **initial snapshot**), then transitions to streaming live WAL changes.
+
+## Fan-out
+
+A single Postgres change can match many active shapes simultaneously. Electric's `ShapeLogCollector` uses a shape matching index to determine which shapes are affected by each incoming transaction. It then appends the relevant operation to each matching shape's log and notifies the waiting HTTP response handlers.
+
+This means one write to Postgres fans out to all clients subscribed to shapes that include the changed row — without Electric making additional database queries per client.
+
+## CDN integration
+
+Electric's HTTP responses carry standard `Cache-Control` headers:
+
+```
+Cache-Control: public, max-age=60, stale-while-revalidate=300
+```
+
+Because shape log segments are immutable (a given offset range always returns the same data), CDNs and reverse proxies can cache them. Many clients requesting the same shape and offset range will hit the CDN rather than Electric directly. This is what enables Electric to scale to large numbers of concurrent readers without proportional load on the sync service or Postgres.
+
+<Tip>
+Electric Cloud uses this property to provide globally distributed, low-latency sync by routing requests through a CDN edge network. Self-hosted deployments can achieve the same by placing a caching CDN or reverse proxy (Nginx, Caddy, Cloudflare, etc.) in front of Electric.
+</Tip>
+
+## The sync service is stateless from the client's perspective
+
+From a client's point of view, Electric is stateless: any request carrying a valid `handle` and `offset` can be served by any Electric instance. Shape logs and handles are persisted in Electric's storage layer (SQLite-backed `ShapeCache`), so horizontal scaling is possible.
+
+Shape **handles** are the client's reference to a specific log. They are generated as `{hash}-{microsecond_timestamp}` and are guaranteed unique — once a handle is issued it is never reused, even across restarts.
+
+## Partial replication
+
+Electric only syncs rows that match the shape's `where` clause. The `ShapeLogCollector` evaluates each incoming change against the shape's filter expression before deciding whether to append it to the log. Rows that move in or out of the filter as data changes generate `insert` or `delete` events respectively.
+
+This partial replication is the key to keeping clients lean: a mobile app syncing `where=user_id='abc'` only ever receives that user's data, regardless of how large the underlying table grows.
+
+## Read-path only — writes go via your API
+
+Electric does **not** accept write mutations. The write path is:
+
+<Steps>
+
+### Client calls your application API
+
+Your UI, agent, or service calls your own API endpoint (REST, tRPC, GraphQL, etc.) to create or mutate data.
+
+### Your API writes to Postgres
+
+The API validates, authorizes, and persists the change with a normal Postgres `INSERT`, `UPDATE`, or `DELETE`.
+
+### Electric reads the WAL
+
+As soon as the transaction commits, Postgres notifies Electric via logical replication. Electric appends the change to matching shape logs.
+
+### Electric streams the change to clients
+
+Clients in live mode receive the update in their next long-poll response and apply it to their local state.
+
+</Steps>
+
+This separation of concerns means Electric never becomes a write bottleneck. Optimistic UI updates can be implemented at the client layer (e.g. with TanStack DB collections) and reconciled once the change arrives back through Electric.
+
+## Summary
+
+| Concern | Where it lives |
+|---|---|
+| Write path | Application API → Postgres |
+| WAL consumption | Electric `ReplicationClient` + `ShapeLogCollector` |
+| Per-shape log storage | `ShapeCache` (SQLite-backed) |
+| Fan-out to clients | `ShapeLogCollector` shape matching index |
+| HTTP delivery | Electric `Plug` layer, cacheable responses |
+| CDN scale-out | Standard `Cache-Control` headers |
+| Partial replication | Shape `where` clause evaluated per change |

@@ -1,0 +1,414 @@
+---
+title: "defineEntity: declare and register agent entity types"
+description: "Reference for defineEntity: EntityDefinition fields, state collections, auto-generated actions, creationSchema, inboxSchemas, and EntityRegistry."
+---
+
+`defineEntity` is the primary API for declaring agent entity types in `@electric-ax/agents-runtime`. An entity definition ties together a description, a creation schema, inbox message schemas, typed state collections, optional custom actions, and the handler function that runs on every wake. This page documents all fields of `EntityDefinition`, how state collections generate write actions, the `EntityRegistry` class for isolated registration, and the global helper functions.
+
+## `defineEntity(name, definition)`
+
+Registers an entity type with the default global registry. The runtime calls `handler(ctx, wake)` every time an entity of this type is woken.
+
+```typescript
+import { defineEntity } from '@electric-ax/agents-runtime'
+import { z } from 'zod'
+
+defineEntity(`pr-reviewer`, {
+  description: `Code review agent`,
+
+  creationSchema: z.object({
+    repo: z.string(),
+    prNumber: z.number().int(),
+  }),
+
+  inboxSchemas: {
+    'pr-opened': z.object({
+      diff: z.string(),
+      baseBranch: z.string().optional(),
+    }),
+  },
+
+  state: {
+    reviewStatus: {
+      schema: z.object({
+        key: z.string(),
+        status: z.enum([`pending`, `reviewing`, `done`]),
+      }),
+      type: `review_status`,
+      primaryKey: `key`,
+    },
+  },
+
+  async handler(ctx, wake) {
+    if (ctx.firstWake && !ctx.db.collections.reviewStatus.get(`current`)) {
+      ctx.db.actions.reviewStatus_insert({
+        row: { key: `current`, status: `reviewing` },
+      })
+    }
+
+    if (wake.type === `message_received`) {
+      ctx.useAgent({
+        systemPrompt: `Review pull requests carefully.`,
+        model: `claude-sonnet-4-5-20250929`,
+        tools: [...ctx.electricTools],
+      })
+      await ctx.agent.run()
+      ctx.db.actions.reviewStatus_update({
+        key: `current`,
+        updater: (draft) => { draft.status = `done` },
+      })
+    }
+  },
+})
+```
+
+**Signature:**
+
+```typescript
+function defineEntity<
+  const TCreationSchema extends EntitySchema | undefined = undefined,
+  const TState extends EntityStateDefinition | undefined = undefined,
+  TActions extends EntityActionMap = {},
+>(
+  name: string,
+  definition: EntityDefinition<TCreationSchema, TState, TActions>
+): void
+```
+
+---
+
+## `EntityDefinition<TCreationSchema, TState, TActions>`
+
+The full definition object passed to `defineEntity`.
+
+### `description`
+
+<ParamField path="description" type="string">
+  Human-readable description of the entity type. Sent to the server during `registerTypes()` and may be surfaced in the agents dashboard.
+</ParamField>
+
+### `creationSchema`
+
+<ParamField path="creationSchema" type="EntitySchema (Zod schema)">
+  Standard Schema–compatible schema (typically a Zod object) that validates spawn arguments. When provided, `ctx.args` in the handler is typed as the schema's output. Validated at spawn time — invalid args cause the spawn to fail.
+
+  ```typescript
+  creationSchema: z.object({
+    repo: z.string(),
+    prNumber: z.number().int(),
+  }),
+  ```
+
+  In the handler, `ctx.args` is typed as `Readonly<{ repo: string; prNumber: number }>`.
+</ParamField>
+
+### `inboxSchemas`
+
+<ParamField path="inboxSchemas" type="Record<string, StandardJSONSchemaV1>">
+  A map of inbox message type names to their JSON schemas. The server validates incoming messages against these schemas before delivering them to the entity. Keys are arbitrary strings identifying message types (e.g., `"pr-opened"`, `"review-request"`).
+
+  ```typescript
+  inboxSchemas: {
+    'pr-opened': z.object({
+      diff: z.string(),
+      baseBranch: z.string().optional(),
+    }),
+    'comment-added': z.object({
+      body: z.string(),
+      author: z.string(),
+    }),
+  },
+  ```
+</ParamField>
+
+### `state`
+
+<ParamField path="state" type="EntityStateDefinition">
+  Declares the entity's typed state collections. Each entry creates:
+  - A TanStack DB collection accessible at `ctx.db.collections.<name>`
+  - Auto-generated write actions at `ctx.db.actions.<name>_insert`, `ctx.db.actions.<name>_update`, and `ctx.db.actions.<name>_delete`
+
+  ```typescript
+  state: {
+    counts: {
+      schema: z.object({
+        key: z.string(),
+        value: z.number(),
+      }),
+      type: `counter_value`,    // event type in the durable stream
+      primaryKey: `key`,        // primary key field name
+    },
+  },
+  ```
+
+  <Expandable title="CollectionDefinition fields">
+    <ParamField path="state[name].schema" type="StandardSchemaV1 (Zod schema)">
+      Standard Schema–compatible schema for the row type. All rows in the collection must match this schema.
+    </ParamField>
+    <ParamField path="state[name].type" type="string">
+      Event type string used in the durable stream (e.g., `"counter_value"`). Defaults to `"state:${name}"` when omitted.
+    </ParamField>
+    <ParamField path="state[name].primaryKey" type="string">
+      Name of the primary key field on the row. Defaults to `"key"`.
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+### `actions`
+
+<ParamField path="actions" type="EntityActionsFactory<TState, TActions>">
+  Factory function that receives the typed state collections and returns a map of custom action functions. Custom actions are available at `ctx.db.actions.<actionName>` and return `EntityTransaction`.
+
+  ```typescript
+  actions: (collections) => ({
+    incrementCount: () => {
+      const current = collections.counts.get(`main`)?.value ?? 0
+      return collections.counts.update(`main`, (draft) => {
+        draft.value = current + 1
+      })
+    },
+  }),
+  ```
+</ParamField>
+
+### `handler`
+
+<ParamField path="handler" type="(ctx: HandlerContext, wake: WakeEvent) => void | Promise<void>" required>
+  The entity handler function. Called on every wake. Receives a typed `HandlerContext` and the `WakeEvent` that triggered this wake.
+
+  See [HandlerContext: the entity handler API](/api/handler-context) for full documentation of the `ctx` object.
+</ParamField>
+
+---
+
+## Auto-generated state actions
+
+For each collection declared under `state`, the runtime generates three write actions on `ctx.db.actions`:
+
+### `<name>_insert({ row })`
+
+Inserts a new row. `row` must conform to the collection's schema.
+
+```typescript
+ctx.db.actions.reviewStatus_insert({
+  row: { key: `current`, status: `pending` },
+})
+```
+
+### `<name>_update({ key, updater })`
+
+Updates an existing row by primary key using an Immer-style draft updater.
+
+```typescript
+ctx.db.actions.reviewStatus_update({
+  key: `current`,
+  updater: (draft) => { draft.status = `done` },
+})
+```
+
+### `<name>_delete({ key })`
+
+Deletes a row by primary key.
+
+```typescript
+ctx.db.actions.reviewStatus_delete({ key: `current` })
+```
+
+All three actions return an `EntityTransaction` with an `isPersisted.promise` property you can await to confirm the write has been durably committed.
+
+```typescript
+const tx = ctx.db.actions.counts_insert({ row: { key: `main`, value: 0 } })
+await tx.isPersisted.promise
+```
+
+---
+
+## Reading state
+
+Reads go through `ctx.db.collections.<name>`, which is a TanStack DB collection:
+
+```typescript
+// Get a single row by primary key
+const current = ctx.db.collections.reviewStatus.get(`current`)
+
+// Get all rows as an array
+const all = ctx.db.collections.reviewStatus.toArray
+```
+
+---
+
+## `EntityRegistry`
+
+`EntityRegistry` is a class for creating isolated entity registries. Use it when you need multiple independent registries in the same process (e.g., in tests) or want to pass a scoped registry to `createRuntimeHandler`.
+
+```typescript
+import { EntityRegistry } from '@electric-ax/agents-runtime'
+
+const registry = new EntityRegistry()
+
+registry.define(`my-entity`, {
+  async handler(ctx) { /* ... */ },
+})
+
+const runtime = createRuntimeHandler({
+  baseUrl: `http://127.0.0.1:4437`,
+  registry,
+})
+```
+
+### `registry.define(name, definition)`
+
+Registers an entity type. Throws if `name` is already registered.
+
+### `registry.get(name)`
+
+Returns `EntityTypeEntry | undefined` for the named entity type.
+
+### `registry.list()`
+
+Returns `Array<EntityTypeEntry>` — all registered entity types.
+
+### `registry.clear()`
+
+Removes all registered entity types. Primarily useful in tests.
+
+---
+
+## Global registry helpers
+
+These functions operate on the default module-level registry populated by top-level `defineEntity` calls.
+
+### `getEntityType(name)`
+
+```typescript
+function getEntityType(name: string): EntityTypeEntry | undefined
+```
+
+Returns the `EntityTypeEntry` for `name` from the default registry, or `undefined` if not found.
+
+### `listEntityTypes()`
+
+```typescript
+function listEntityTypes(): Array<EntityTypeEntry>
+```
+
+Returns all entity types in the default registry.
+
+### `clearRegistry()`
+
+```typescript
+function clearRegistry(): void
+```
+
+Clears the default registry. Useful for resetting state between tests.
+
+### `createEntityRegistry()`
+
+```typescript
+function createEntityRegistry(): EntityRegistry
+```
+
+Creates and returns a new, empty `EntityRegistry` instance.
+
+### `resolveDefine(registry?)`
+
+```typescript
+function resolveDefine(
+  registry?: EntityRegistry
+): (name: string, definition: AnyEntityDefinition) => void
+```
+
+Returns `registry.define.bind(registry)` when a registry is provided, or the global `defineEntity` when omitted. Useful in helper libraries that accept an optional registry parameter.
+
+---
+
+## `EntityTypeEntry`
+
+The shape of an entry in the registry.
+
+<ResponseField name="name" type="string" required>
+  The entity type name as passed to `defineEntity`.
+</ResponseField>
+
+<ResponseField name="definition" type="AnyEntityDefinition" required>
+  The entity definition object (loosely typed to allow the registry to store definitions with different generic parameters).
+</ResponseField>
+
+---
+
+## Complete example
+
+```typescript
+import { z } from 'zod'
+import { defineEntity, createRuntimeHandler } from '@electric-ax/agents-runtime'
+
+defineEntity(`research-agent`, {
+  description: `Autonomous research agent`,
+
+  creationSchema: z.object({
+    topic: z.string(),
+    maxSources: z.number().int().min(1).max(20).default(5),
+  }),
+
+  inboxSchemas: {
+    'refine-query': z.object({
+      query: z.string(),
+    }),
+  },
+
+  state: {
+    findings: {
+      schema: z.object({
+        key: z.string(),
+        source: z.string(),
+        summary: z.string(),
+        relevance: z.number(),
+      }),
+      type: `finding`,
+      primaryKey: `key`,
+    },
+    progress: {
+      schema: z.object({
+        key: z.string(),
+        sourcesSearched: z.number(),
+        done: z.boolean(),
+      }),
+      type: `research_progress`,
+      primaryKey: `key`,
+    },
+  },
+
+  async handler(ctx, wake) {
+    const { topic, maxSources } = ctx.args
+
+    if (ctx.firstWake) {
+      ctx.db.actions.progress_insert({
+        row: { key: `status`, sourcesSearched: 0, done: false },
+      })
+    }
+
+    ctx.useAgent({
+      systemPrompt: `Research the topic "${topic}" using up to ${maxSources} sources.`,
+      model: `claude-sonnet-4-5-20250929`,
+      tools: [...ctx.electricTools],
+    })
+
+    await ctx.agent.run()
+
+    const allFindings = ctx.db.collections.findings.toArray
+    if (allFindings.length >= maxSources) {
+      ctx.db.actions.progress_update({
+        key: `status`,
+        updater: (draft) => { draft.done = true },
+      })
+    }
+  },
+})
+
+const runtime = createRuntimeHandler({
+  baseUrl: process.env.AGENTS_SERVER_URL!,
+  serveEndpoint: process.env.WEBHOOK_URL!,
+})
+
+await runtime.registerTypes()
+```

@@ -1,0 +1,141 @@
+---
+title: "Shapes: partial Postgres replication with Electric sync"
+description: "Learn how Electric uses Shapes to sync a filtered subset of a Postgres table to clients, including table, where, and columns parameters."
+---
+
+Shapes are Electric's mechanism for partial replication. Rather than syncing an entire Postgres database to every client, a Shape defines a precise, filtered view of a single table — only the rows and columns your client actually needs are streamed over HTTP. This page explains how Shapes work, what parameters control them, how handles identify shape logs, and provides examples you can run immediately.
+
+## What is a Shape?
+
+A Shape is a filtered subset of a single Postgres table that Electric syncs to a client. When you subscribe to a Shape, Electric materializes the matching rows into an append-only log and streams that log to you over HTTP. As rows in Postgres change, Electric appends new entries to the log and delivers them in real time.
+
+A Shape is always rooted in **one table**. Electric does not support multi-table joins within a single Shape definition. Cross-table relationships can be handled by subscribing to multiple Shapes in parallel.
+
+## Shape parameters
+
+You define a Shape by passing query parameters to the HTTP endpoint `GET /v1/shape`.
+
+| Parameter | Required | Description |
+|---|---|---|
+| `table` | Yes | The Postgres table to sync. May include a schema prefix, e.g. `public.todos`. Defaults to `public` schema if no prefix is given. |
+| `where` | No | A PostgreSQL `WHERE` clause that filters which rows are included. Only rows matching the clause are synced. |
+| `columns` | No | A comma-separated list of column names to include. Always include primary key columns when using this option. |
+| `replica` | No | `default` (changed columns only on updates) or `full` (full row on updates and deletes, with `old_value` for changed columns). |
+
+### The `table` parameter
+
+`table` is the only required parameter. It names the Postgres table Electric watches.
+
+```bash
+# Sync every row and column in the todos table
+curl -i 'http://localhost:3000/v1/shape?table=todos&offset=-1'
+```
+
+You can qualify the table with a schema name:
+
+```bash
+curl -i 'http://localhost:3000/v1/shape?table=myschema.todos&offset=-1'
+```
+
+### The `where` parameter
+
+`where` accepts a standard PostgreSQL `WHERE` clause. Electric evaluates the clause server-side and only syncs rows for which it evaluates to `true`.
+
+```bash
+# Only sync todos belonging to a specific user
+curl -i "http://localhost:3000/v1/shape?table=todos&where=user_id%3D'abc-123'&offset=-1"
+```
+
+You can use positional parameters in your `where` clause and supply their values via `params[n]=` query parameters:
+
+```bash
+# Parameterized where clause — value is safely interpolated
+curl -i "http://localhost:3000/v1/shape?table=todos&where=user_id%3D%241&params[1]=abc-123&offset=-1"
+```
+
+### The `columns` parameter
+
+`columns` is a comma-separated list of column names. If specified, Electric streams only those columns. You **must** include the primary key columns when selecting a subset of columns, otherwise Electric cannot correctly track row identity.
+
+```bash
+# Sync only id, title, and completed — no other columns
+curl -i 'http://localhost:3000/v1/shape?table=todos&columns=id,title,completed&offset=-1'
+```
+
+## Shape immutability
+
+A Shape definition is **immutable per subscription**. Once you start syncing with a given set of parameters, the shape's definition is fixed for the lifetime of that subscription. The server uses the shape definition (table + where + columns) as a key to look up or create a shape log. If you need a different filter, you start a new Shape with different parameters.
+
+## Shape handles
+
+When Electric creates or looks up a Shape, it assigns the subscription a **shape handle** — an opaque string identifier returned in the `electric-handle` response header. A shape handle has the format `{hash}-{microsecond_timestamp}`, for example `3833821-1721812114261`.
+
+You must echo the handle back in the `handle` query parameter on all subsequent requests where `offset` is not `-1`. This lets Electric efficiently serve the correct log segment without re-evaluating the shape definition on every request.
+
+<Note>
+Shape handles are unique and never reused. Electric enforces this with a monotonic timestamp and a unique index on the handle column. Even after a server restart, old handles persist and new ones receive fresh timestamps.
+</Note>
+
+## Shape log expiry and 409 responses
+
+Electric may occasionally expire a shape log — for example during schema changes or administrative operations. When this happens, the server responds with **HTTP 409** and returns a `must-refetch` control message. The response may also include a new `electric-handle` header pointing to the replacement shape.
+
+On receiving a 409, your client should discard locally cached data and restart the sync from `offset=-1`, using the new handle if provided.
+
+## Example: HTTP requests for common Shapes
+
+**Sync all todos from scratch:**
+
+```bash
+curl -i 'http://localhost:3000/v1/shape?table=todos&offset=-1'
+```
+
+**Filter by user:**
+
+```bash
+curl -i "http://localhost:3000/v1/shape?table=todos&where=user_id%3D'abc-123'&offset=-1"
+```
+
+**Select specific columns:**
+
+```bash
+curl -i 'http://localhost:3000/v1/shape?table=todos&columns=id,title,completed&offset=-1'
+```
+
+**Continue syncing from a known offset (requires handle):**
+
+```bash
+curl -i 'http://localhost:3000/v1/shape?table=todos&handle=3833821-1721812114261&offset=26800584_4&live=true'
+```
+
+## Using Shapes with React
+
+The `@electric-sql/react` package provides a `useShape` hook that manages the full Shape lifecycle — initial sync, incremental updates, and live long-polling — for you:
+
+```typescript
+import { useShape } from '@electric-sql/react'
+
+function TodoList() {
+  const { data } = useShape({
+    url: `http://localhost:3000/v1/shape`,
+    params: {
+      table: `todos`,
+      where: `user_id = 'abc-123'`,
+    },
+  })
+
+  return (
+    <ul>
+      {data.map((todo) => (
+        <li key={todo.id}>{todo.title}</li>
+      ))}
+    </ul>
+  )
+}
+```
+
+`useShape` automatically handles offset tracking, live polling, 409 recovery, and re-renders when new data arrives.
+
+<Tip>
+In production you should proxy Electric behind a server function or edge route rather than calling the Electric HTTP API directly from the browser. Your proxy can inject authentication and enforce row-level security by controlling the `where` clause server-side.
+</Tip>

@@ -1,0 +1,565 @@
+---
+title: "HandlerContext: the Electric Agents entity handler API"
+description: "Reference for HandlerContext (ctx): firstWake, db collections, useAgent, agent.run, spawn, observe, mkdb, send, sleep, and the WakeEvent argument."
+---
+
+Every entity handler in `@electric-ax/agents-runtime` receives a `HandlerContext` as its first argument. The context object exposes the entity's identity, materialized state, agent configuration, and all the primitives for spawning children, observing other entities, and writing to shared state. This page documents every property and method on `ctx`, along with the `WakeEvent` second argument.
+
+```typescript
+defineEntity(`my-entity`, {
+  async handler(ctx, wake) {
+    // ctx: HandlerContext
+    // wake: WakeEvent
+  },
+})
+```
+
+---
+
+## Identity properties
+
+### `ctx.firstWake`
+
+`boolean` — `true` only on the very first wake for this entity instance. Use this to perform one-time initialization such as inserting default state.
+
+```typescript
+if (ctx.firstWake) {
+  ctx.db.actions.status_insert({ row: { key: `current`, value: `idle` } })
+}
+```
+
+### `ctx.entityUrl`
+
+`string` — the URL uniquely identifying this entity instance (e.g., `/research-agent/r-42`).
+
+### `ctx.entityType`
+
+`string` — the entity type name as registered with `defineEntity`.
+
+### `ctx.args`
+
+`TArgs` — immutable spawn arguments validated against `creationSchema`. Typed as the schema's output when `creationSchema` is provided.
+
+```typescript
+const { repo, prNumber } = ctx.args  // typed if creationSchema is set
+```
+
+### `ctx.tags`
+
+`Readonly<EntityTags>` — key/value tag map associated with this entity. Tags are set with `ctx.setTag` and can be used to group and observe entities.
+
+---
+
+## State and database
+
+### `ctx.db`
+
+`EntityStreamDBWithActions<TState, TActions>` — the entity's materialized StreamDB. Exposes two sub-namespaces:
+
+#### `ctx.db.collections.<name>`
+
+A TanStack DB collection for the named state collection declared under `definition.state`. Use these for reads.
+
+```typescript
+const row = ctx.db.collections.status.get(`current`)   // returns T | undefined
+const all  = ctx.db.collections.status.toArray          // T[]
+```
+
+#### `ctx.db.actions.<name>_insert({ row })`
+
+Insert a new row into the named collection.
+
+```typescript
+ctx.db.actions.status_insert({ row: { key: `current`, value: `idle` } })
+```
+
+#### `ctx.db.actions.<name>_update({ key, updater })`
+
+Update an existing row by primary key using an Immer-style draft function.
+
+```typescript
+ctx.db.actions.status_update({
+  key: `current`,
+  updater: (draft) => { draft.value = `working` },
+})
+```
+
+#### `ctx.db.actions.<name>_delete({ key })`
+
+Delete a row by primary key.
+
+```typescript
+ctx.db.actions.status_delete({ key: `current` })
+```
+
+All three actions return an `EntityTransaction`. Await `tx.isPersisted.promise` to confirm the write has been durably committed.
+
+```typescript
+const tx = ctx.db.actions.counts_insert({ row: { key: `main`, value: 0 } })
+await tx.isPersisted.promise
+```
+
+### `ctx.state`
+
+`StateProxy` — a proxy over the state collections that provides `insert`, `update`, `delete`, `get`, and `toArray` directly on each collection. Equivalent to `ctx.db.collections` but with a simpler ergonomic interface.
+
+```typescript
+ctx.state.status.insert({ key: `current`, value: `idle` })
+const row = ctx.state.status.get(`current`)
+```
+
+### `ctx.events`
+
+`Array<ChangeEvent>` — the list of stream change events that triggered this wake.
+
+---
+
+## Agent configuration
+
+### `ctx.useAgent(config)`
+
+Configures the LLM agent for this wake. Must be called before `ctx.agent.run()`. Calling `useAgent` multiple times in one handler is allowed — only the last configuration takes effect.
+
+```typescript
+ctx.useAgent({
+  systemPrompt: `You are a helpful assistant.`,
+  model: `claude-sonnet-4-5-20250929`,
+  tools: [...ctx.electricTools, myTool],
+})
+```
+
+<ParamField path="config.systemPrompt" type="string" required>
+  The system prompt for the LLM.
+</ParamField>
+
+<ParamField path="config.model" type="string | Model">
+  The model identifier (e.g., `"claude-sonnet-4-5-20250929"`) or a `Model` object from `@mariozechner/pi-ai`.
+</ParamField>
+
+<ParamField path="config.tools" type="AgentTool[]">
+  Array of tools available to the agent. Pass `...ctx.electricTools` to include the built-in runtime tools.
+</ParamField>
+
+<ParamField path="config.provider" type="KnownProvider">
+  Optional provider override. Inferred from the model name by default.
+</ParamField>
+
+<ParamField path="config.streamFn" type="StreamFn">
+  Optional custom streaming function.
+</ParamField>
+
+<ParamField path="config.getApiKey" type="(provider: string) => Promise<string | undefined> | string | undefined">
+  Optional API key resolver. Falls back to environment variables by default.
+</ParamField>
+
+### `ctx.agent`
+
+`AgentHandle` — the agent handle created by the most recent `ctx.useAgent()` call.
+
+#### `ctx.agent.run(input?)`
+
+```typescript
+ctx.agent.run(input?: string): Promise<AgentRunResult>
+```
+
+Runs the configured LLM agent. Assembles the entity's context from the materialized timeline and processes the wake's trigger message. Returns an `AgentRunResult`.
+
+```typescript
+const result = await ctx.agent.run()
+// result.toolCalls: Array<{ name, args, result }>
+// result.writes: Array<ChangeEvent>
+// result.usage: { tokens: number; duration: number }
+```
+
+If you do not call `ctx.useAgent()`, the runtime does not run an LLM for that wake.
+
+### `ctx.electricTools`
+
+`Array<AgentTool>` — built-in runtime tools provided by the runtime (schedule management, etc.). Pass these through to `useAgent` to give the agent access to runtime capabilities.
+
+---
+
+## Spawning child entities
+
+### `ctx.spawn(type, id, args?, opts?)`
+
+```typescript
+ctx.spawn(
+  type: string,
+  id: string,
+  args?: Record<string, unknown>,
+  opts?: {
+    initialMessage?: unknown
+    wake?: Wake
+    tags?: Record<string, string>
+    observe?: boolean
+  }
+): Promise<EntityHandle>
+```
+
+Spawns a child entity of the given type with the given `id`. Returns an `EntityHandle` for observing the child.
+
+<ParamField path="type" type="string" required>
+  The entity type name to spawn (must be registered with `defineEntity`).
+</ParamField>
+
+<ParamField path="id" type="string" required>
+  Unique identifier for the child entity within its type. Used to construct the entity URL.
+</ParamField>
+
+<ParamField path="args" type="Record<string, unknown>">
+  Spawn arguments passed to the child's `ctx.args`. Validated against the child's `creationSchema`.
+</ParamField>
+
+<ParamField path="opts.initialMessage" type="unknown">
+  Optional initial message delivered to the child's inbox on spawn.
+</ParamField>
+
+<ParamField path="opts.wake" type="Wake">
+  Wake condition for the parent to be woken when the child changes state. Defaults to `"runFinished"`.
+</ParamField>
+
+<ParamField path="opts.tags" type="Record<string, string>">
+  Tags to attach to the child entity at creation.
+</ParamField>
+
+<ParamField path="opts.observe" type="boolean" default="true">
+  When `false`, the parent does not subscribe to the child's stream. The returned `EntityHandle` is fire-and-forget; `.run`, `.text`, and `.status` throw if accessed. Use for high-fanout patterns where the parent never awaits child completion.
+</ParamField>
+
+```typescript
+const child = await ctx.spawn(`researcher`, `r-1`, { topic: `durability` })
+await child.run
+
+const results = await child.text()
+console.log(results)
+```
+
+### `EntityHandle`
+
+The handle returned by `ctx.spawn`.
+
+<ResponseField name="entityUrl" type="string" required>
+  The spawned entity's URL.
+</ResponseField>
+
+<ResponseField name="db" type="EntityStreamDB">
+  The child's materialized stream database.
+</ResponseField>
+
+<ResponseField name="events" type="Array<ChangeEvent>">
+  Change events from the child's stream.
+</ResponseField>
+
+<ResponseField name="run" type="Promise<void>">
+  Resolves when the child entity finishes its current run.
+</ResponseField>
+
+<ResponseField name="text" type="() => Promise<Array<string>>">
+  Returns the child's text outputs.
+</ResponseField>
+
+<ResponseField name="send" type="(msg: unknown) => void">
+  Send a message to the child's inbox.
+</ResponseField>
+
+<ResponseField name="status" type="() => ChildStatus | undefined">
+  Returns the child's current status, or `undefined` if not yet available.
+</ResponseField>
+
+---
+
+## Observing other entities and state
+
+### `ctx.observe(source, opts?)`
+
+Observes an entity or shared state stream. Returns a typed handle. The source argument is constructed using observation source helpers (`entity`, `entities`, `tagged`, `db`, etc.) exported from the package.
+
+```typescript
+import { entity, db } from '@electric-ax/agents-runtime'
+
+// Observe a specific entity
+const handle = await ctx.observe(entity(`/researcher/r-2`), {
+  wake: `runFinished`,
+})
+const status = handle.status()
+
+// Observe a shared state stream
+const board = await ctx.observe(db(`board-1`, boardSchema))
+board.findings.insert({ key: `f-1`, domain: `security`, finding: `XSS` })
+```
+
+<ParamField path="source" type="ObservationSource" required>
+  Observation source descriptor. Built with `entity()`, `entities()`, `tagged()`, `db()`, or `cron()`.
+</ParamField>
+
+<ParamField path="opts.wake" type="Wake">
+  When to wake the parent due to changes in this observation. Accepts:
+  - `"runFinished"` — wake when the observed entity finishes a run
+  - `{ on: "runFinished", includeResponse?: boolean }` — same, with response text in the wake
+  - `{ on: "change", collections?: string[], ops?: TagOperation[], debounceMs?: number, timeoutMs?: number }` — wake on specific collection changes
+</ParamField>
+
+---
+
+## Shared state
+
+### `ctx.mkdb(id, schema)`
+
+```typescript
+ctx.mkdb<T extends SharedStateSchemaMap>(
+  id: string,
+  schema: T
+): SharedStateHandle<T>
+```
+
+Creates a new shared state stream with the given `id` and `schema`. Throws if a stream with that `id` already exists. Returns a `SharedStateHandle` for reading and writing. Only call `mkdb` when `ctx.firstWake` is true.
+
+```typescript
+const boardSchema = {
+  findings: {
+    schema: z.object({ key: z.string(), domain: z.string(), finding: z.string() }),
+    type: `finding`,
+    primaryKey: `key`,
+  },
+}
+
+if (ctx.firstWake) {
+  ctx.mkdb(`board-1`, boardSchema)
+}
+```
+
+### `SharedStateHandle<TSchema>`
+
+<ResponseField name="id" type="string" required>
+  The shared state stream identifier.
+</ResponseField>
+
+For each collection in `TSchema`, the handle also exposes a `StateCollectionProxy<Row, Insert, Key>`:
+
+```typescript
+handle.findings.insert({ key: `f-1`, domain: `security`, finding: `XSS found` })
+handle.findings.update(`f-1`, (draft) => { draft.finding = `updated` })
+handle.findings.delete(`f-1`)
+const row = handle.findings.get(`f-1`)
+const all = handle.findings.toArray
+```
+
+---
+
+## Messaging
+
+### `ctx.send(entityUrl, payload, opts?)`
+
+```typescript
+ctx.send(
+  entityUrl: string,
+  payload: unknown,
+  opts?: { type?: string; afterMs?: number }
+): void
+```
+
+Sends a message to another entity's inbox. Fire-and-forget — the message is enqueued but not awaited.
+
+<ParamField path="entityUrl" type="string" required>
+  Target entity URL (e.g., `/other-entity/id`).
+</ParamField>
+
+<ParamField path="payload" type="unknown" required>
+  The message payload.
+</ParamField>
+
+<ParamField path="opts.type" type="string">
+  Message type name. Used to route the message to the matching `inboxSchemas` entry.
+</ParamField>
+
+<ParamField path="opts.afterMs" type="number">
+  Deliver the message after this many milliseconds (delayed delivery).
+</ParamField>
+
+```typescript
+ctx.send(`/other-entity/id`, { text: `hello` }, { type: `message` })
+```
+
+---
+
+## Context and timeline
+
+### `ctx.useContext(config)`
+
+```typescript
+ctx.useContext(config: UseContextConfig): void
+```
+
+Configures context assembly for the agent. Declares named sources with their content and cache tiers so the runtime can build a token-bounded context window.
+
+### `ctx.timelineMessages(opts?)`
+
+Returns the entity's materialized timeline as an array of `TimestampedMessage` objects suitable for inclusion in an LLM prompt.
+
+### `ctx.insertContext(id, entry)`
+
+Inserts a named context entry into the entity's context stream.
+
+### `ctx.removeContext(id)`
+
+Removes a context entry by ID.
+
+### `ctx.getContext(id)`
+
+Returns a `ContextEntry` by ID, or `undefined` if not found.
+
+### `ctx.listContext()`
+
+Returns all context entries as `Array<ContextEntry>`.
+
+---
+
+## Lifecycle
+
+### `ctx.sleep()`
+
+Marks the entity as idle. The runtime will not schedule another wake until an external event arrives (inbox message, cron, or observation trigger).
+
+### `ctx.recordRun()`
+
+```typescript
+ctx.recordRun(): RunHandle
+```
+
+Records a non-LLM run on the entity's built-in `runs` collection. Use this to bracket an external operation (CLI subprocess, HTTP call, etc.) so observers waking on `"runFinished"` are notified when it completes.
+
+```typescript
+const run = ctx.recordRun()
+// ... do external work ...
+run.end({ status: `completed` })
+```
+
+### `ctx.setTag(key, value)`
+
+```typescript
+ctx.setTag(key: string, value: string): Promise<void>
+```
+
+Sets a tag on the entity. Tags are durable and can be used for observation targeting.
+
+### `ctx.removeTag(key)`
+
+```typescript
+ctx.removeTag(key: string): Promise<void>
+```
+
+Removes a tag by key.
+
+### `ctx.useCodingAgent(sessionId, opts)`
+
+```typescript
+ctx.useCodingAgent(sessionId: string, opts: UseCodingAgentOptions): Promise<CodingSessionHandle>
+```
+
+Spawn-or-attach a coding-session entity backed by Claude Code or Codex CLI. Returns a `CodingSessionHandle` for prompting and observing the session.
+
+---
+
+## `WakeEvent` (the `wake` argument)
+
+The second argument to `handler(ctx, wake)` describes what triggered this wake.
+
+<ResponseField name="wake.source" type="string">
+  The source stream path that triggered the wake.
+</ResponseField>
+
+<ResponseField name="wake.type" type="string">
+  The event type (e.g., `"message_received"`, `"runFinished"`).
+</ResponseField>
+
+<ResponseField name="wake.fromOffset" type="number">
+  Starting stream offset of the events that triggered this wake.
+</ResponseField>
+
+<ResponseField name="wake.toOffset" type="number">
+  Ending stream offset.
+</ResponseField>
+
+<ResponseField name="wake.eventCount" type="number">
+  Number of events that triggered this wake.
+</ResponseField>
+
+<ResponseField name="wake.payload" type="unknown">
+  Optional payload attached to the wake event (e.g., an inbox message body).
+</ResponseField>
+
+<ResponseField name="wake.summary" type="string">
+  Optional human-readable summary of the wake trigger.
+</ResponseField>
+
+```typescript
+async handler(ctx, wake) {
+  if (wake.type === `message_received`) {
+    // Handle incoming inbox message
+    await ctx.agent.run()
+  }
+}
+```
+
+---
+
+## Full example
+
+```typescript
+import { defineEntity } from '@electric-ax/agents-runtime'
+import { entity } from '@electric-ax/agents-runtime'
+import { z } from 'zod'
+
+defineEntity(`coordinator`, {
+  description: `Coordinates a fleet of research agents`,
+
+  creationSchema: z.object({
+    topic: z.string(),
+    agentCount: z.number().int().min(1).max(10),
+  }),
+
+  state: {
+    summary: {
+      schema: z.object({ key: z.string(), text: z.string() }),
+      type: `summary`,
+      primaryKey: `key`,
+    },
+  },
+
+  async handler(ctx, wake) {
+    const { topic, agentCount } = ctx.args
+
+    if (ctx.firstWake) {
+      // Spawn child agents
+      for (let i = 0; i < agentCount; i++) {
+        await ctx.spawn(`researcher`, `r-${i}`, { topic }, {
+          wake: `runFinished`,
+        })
+      }
+    }
+
+    // When a child finishes, collect its text output
+    if (wake.type === `runFinished`) {
+      const child = await ctx.observe(entity(wake.source))
+      const texts = await child.text()
+
+      ctx.db.actions.summary_insert({
+        row: { key: wake.source, text: texts.join(`\n`) },
+      })
+    }
+
+    // Run the coordinator agent when all children have results
+    const done = ctx.db.collections.summary.toArray.length >= agentCount
+    if (done) {
+      ctx.useAgent({
+        systemPrompt: `Synthesize the research findings on "${topic}".`,
+        model: `claude-sonnet-4-5-20250929`,
+        tools: [...ctx.electricTools],
+      })
+      await ctx.agent.run()
+      ctx.sleep()
+    }
+  },
+})
+```

@@ -1,0 +1,115 @@
+{
+  "projectType": "data-platform",
+  "projectName": "Electric",
+  "projectDescription": "A real-time Postgres sync engine that streams data from Postgres to any client or service via an HTTP API, with support for partial replication using Shapes and an agent platform for building durable AI workflows on live data.",
+  "theme": "luma",
+  "primaryColor": "#f4f4f4",
+  "lightColor": "#74fcfc",
+  "darkColor": "#d3bcfc",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "quickstart",
+              "deployment"
+            ]
+          },
+          {
+            "group": "Core Concepts",
+            "pages": [
+              "concepts/shapes",
+              "concepts/sync-protocol",
+              "concepts/architecture"
+            ]
+          },
+          {
+            "group": "Guides",
+            "pages": [
+              "guides/auth-and-security",
+              "guides/write-patterns",
+              "guides/caching-and-cdn",
+              "guides/troubleshooting"
+            ]
+          },
+          {
+            "group": "Agents",
+            "pages": [
+              "agents/overview",
+              "agents/quickstart",
+              "agents/entities",
+              "agents/shared-state"
+            ]
+          },
+          {
+            "group": "Integrations",
+            "pages": [
+              "integrations/react",
+              "integrations/tanstack-db",
+              "integrations/elixir",
+              "integrations/frameworks"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "API Reference",
+        "groups": [
+          {
+            "group": "HTTP API",
+            "pages": [
+              "api/http-overview",
+              "api/http-shapes",
+              "api/http-config"
+            ]
+          },
+          {
+            "group": "TypeScript Client",
+            "pages": [
+              "api/typescript-client",
+              "api/shape-stream",
+              "api/types"
+            ]
+          },
+          {
+            "group": "Agents Runtime",
+            "pages": [
+              "api/agents-runtime",
+              "api/define-entity",
+              "api/handler-context"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Real-time Postgres sync via HTTP API with CDN-compatible caching",
+    "Partial replication using Shapes — sync only the data you need with SQL WHERE filters",
+    "TypeScript and Elixir client SDKs with React hooks integration",
+    "Agent platform for building durable AI workflows on live Postgres data",
+    "TanStack DB integration for optimistic mutations and live queries",
+    "Electric Cloud for zero-ops hosted sync with Neon/Postgres",
+    "Fan-out architecture supporting massive numbers of concurrent clients",
+    "Built-in support for write-path patterns via API → Postgres → Electric sync loop"
+  ],
+  "publicApiSurface": [
+    "GET /v1/shape — HTTP API endpoint for syncing shape data",
+    "ShapeStream — low-level streaming client for consuming shape logs",
+    "Shape — high-level client with materialized state from a ShapeStream",
+    "useShape — React hook for pulling shape data into components",
+    "defineEntity — define a durable agent entity with state and handler",
+    "createRuntimeHandler — create a webhook entrypoint for the agents runtime",
+    "createRuntimeHandler / createRuntimeRouter — agents-runtime webhook server",
+    "electricCollectionOptions — TanStack DB collection backed by Electric shape",
+    "ShapeStreamOptions — configuration for ShapeStream (url, table, where, columns, offset, parser)",
+    "ELECTRIC_PROTOCOL_QUERY_PARAMS — list of Electric query parameter names",
+    "snakeCamelMapper / createColumnMapper — column name mapping utilities",
+    "FetchError — error class for Electric HTTP fetch failures",
+    "isChangeMessage / isControlMessage — message type guards"
+  ]
+}

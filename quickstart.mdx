@@ -1,81 +1,207 @@
 ---
-title: "Quickstart"
-description: "Start building awesome documentation in minutes"
-icon: 'rocket'
+title: "Quickstart: Get Electric syncing Postgres in minutes"
+description: "Get Electric running locally with Docker, verify sync over HTTP, and integrate the TypeScript client or React hook into your application in minutes."
 ---
 
-## Get started in three steps
+This quickstart walks you through the fastest path to real-time Postgres sync with Electric. By the end you'll have Electric running locally, a shape stream verified with `curl`, and a working React component that updates live as data changes. All you need is a Postgres database and Docker.
 
-Get your documentation site running locally and make your first customization.
+## Prerequisites
 
-### Step 1: Set up your local environment
+- **Postgres v14+** with logical replication enabled. Set `wal_level=logical` in your Postgres config, and make sure the connecting user has the `REPLICATION` role.
+- **Docker** installed and running on your machine.
 
-<AccordionGroup>
-  <Accordion icon="copy" title="Clone your docs locally">
-    During the onboarding process, you created a GitHub repository with your docs content if you didn't already have one. You can find a link to this repository in your [dashboard](https://dashboard.mintlify.com).
-    
-    To clone the repository locally so that you can make and preview changes to your docs, follow the [Cloning a repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository) guide in the GitHub docs.
-  </Accordion>
-  <Accordion icon="rectangle-terminal" title="Start the preview server">
-    1. Install the Mintlify CLI: `npm i -g mint`
-    2. Navigate to your docs directory and run: `mint dev`
-    3. Open `http://localhost:3000` to see your docs live!
-    
-    <Tip>Your preview updates automatically as you edit files.</Tip>
-  </Accordion>
-</AccordionGroup>
+<Tip>
+  If you'd rather skip self-hosting entirely, the Electric Cloud option provisions everything for you. See the note at the end of this page.
+</Tip>
 
-### Step 2: Deploy your changes
+<Steps>
+  <Step title="Run Electric">
+    Start Electric with a single Docker command, pointing it at your Postgres database:
 
-<AccordionGroup>
-  <Accordion icon="github" title="Install our GitHub app">
-    Install the Mintlify GitHub app from your [dashboard](https://dashboard.mintlify.com/settings/organization/github-app).
-    
-    Our GitHub app automatically deploys your changes to your docs site, so you don't need to manage deployments yourself.
-</Accordion>
-<Accordion icon="palette" title="Update your site name and colors">
-    For a first change, let's update the name and colors of your docs site.
+    ```bash
+    docker run \
+      -e DATABASE_URL=postgresql://user:pass@host/db \
+      -p 3000:3000 \
+      electricsql/electric
+    ```
 
-    1. Open `docs.json` in your editor.
-    2. Change the `"name"` field to your project name.
-    3. Update the `"colors"` to match your brand.
-    4. Save and see your changes instantly at `http://localhost:3000`.
+    Replace `DATABASE_URL` with your actual connection string. Electric connects to Postgres, begins tailing the WAL, and exposes the sync API on port `3000`.
 
-    <Tip>Try changing the primary color to see an immediate difference!</Tip>
-  </Accordion>
-</AccordionGroup>
+    <Note>
+      The `electricsql/electric` image listens on port `3000` by default. The health endpoint at `http://localhost:3000/v1/health` returns `200` once Electric is ready.
+    </Note>
+  </Step>
 
-### Step 3: Go live
+  <Step title="Verify sync with curl">
+    Make sure you have a table in Postgres to sync. If you don't have one yet, create a simple example:
 
-<Accordion icon="rocket" title="Publish your docs">
-  1. Commit and push your changes.
-  2. Your docs will update and be live in moments!
-</Accordion>
+    ```sql
+    CREATE TABLE foo (id SERIAL PRIMARY KEY, title TEXT);
+    INSERT INTO foo (title) VALUES ('hello'), ('world');
+    ```
+
+    Then start syncing the `foo` table by calling the shape endpoint:
+
+    ```bash
+    curl -i 'http://localhost:3000/v1/shape?table=foo&offset=-1'
+    ```
+
+    Electric returns an initial snapshot of all rows followed by a live changelog. The `-i` flag shows response headers, which include the shape handle and offset values you'll use for subsequent requests.
+  </Step>
+
+  <Step title="Install the TypeScript client">
+    Add the Electric client to your project:
+
+    <CodeGroup>
+
+    ```bash npm
+    npm i @electric-sql/client
+    ```
+
+    ```bash pnpm
+    pnpm add @electric-sql/client
+    ```
+
+    ```bash yarn
+    yarn add @electric-sql/client
+    ```
+
+    </CodeGroup>
+
+    The client exports `ShapeStream` for row-by-row updates and `Shape` for whole-shape snapshots.
+
+    **`ShapeStream`** — subscribe to individual row changes as they arrive:
+
+    ```typescript
+    import { ShapeStream } from '@electric-sql/client'
+
+    const stream = new ShapeStream({
+      url: `http://localhost:3000/v1/shape`,
+      params: {
+        table: `foo`,
+      },
+    })
+
+    stream.subscribe((messages) => {
+      // messages is an array of one or more row updates
+      console.log(messages)
+    })
+    ```
+
+    **`Shape`** — get the full current state of a shape and subscribe to updates:
+
+    ```typescript
+    import { ShapeStream, Shape } from '@electric-sql/client'
+
+    const stream = new ShapeStream({
+      url: `http://localhost:3000/v1/shape`,
+      params: {
+        table: `foo`,
+      },
+    })
+    const shape = new Shape(stream)
+
+    // Resolves with the latest rows once the shape is fully loaded
+    const rows = await shape.rows
+
+    // Subscribe to live updates
+    shape.subscribe(({ rows }) => {
+      console.log('Shape updated:', rows)
+    })
+    ```
+  </Step>
+
+  <Step title="Use the React hook">
+    Install the React integration package:
+
+    <CodeGroup>
+
+    ```bash npm
+    npm i @electric-sql/react
+    ```
+
+    ```bash pnpm
+    pnpm add @electric-sql/react
+    ```
+
+    ```bash yarn
+    yarn add @electric-sql/react
+    ```
+
+    </CodeGroup>
+
+    The `useShape` hook pulls a live shape into any React component. `Shape` and `ShapeStream` instances are cached globally, so reusing the same shape across multiple components is cheap.
+
+    ```tsx
+    import { useShape } from '@electric-sql/react'
+
+    export default function FooList() {
+      const { isLoading, data } = useShape({
+        url: 'http://localhost:3000/v1/shape',
+        params: {
+          table: `foo`,
+        },
+      })
+
+      if (isLoading) {
+        return <div>loading</div>
+      }
+
+      return (
+        <div>
+          {data.map((foo) => (
+            <div key={foo.id}>{foo.title}</div>
+          ))}
+        </div>
+      )
+    }
+    ```
+
+    You can narrow the shape to a subset of rows using a SQL `WHERE` clause:
+
+    ```tsx
+    import { useShape } from '@electric-sql/react'
+
+    function Component() {
+      const { data } = useShape({
+        url: `http://localhost:3000/v1/shape`,
+        params: {
+          table: `foo`,
+          where: `title LIKE 'foo%'`,
+        },
+      })
+
+      return JSON.stringify(data)
+    }
+    ```
+
+    The hook re-renders the component whenever Postgres rows that match the shape change.
+  </Step>
+</Steps>
+
+## Electric Cloud
+
+If you don't want to self-host Electric, Electric Cloud provides a zero-ops option. The `@electric-sql/start` CLI bootstraps a full stack — Neon Postgres, Electric Cloud sync service, and a TanStack Start template app — with a single command:
+
+```bash
+pnpx @electric-sql/start my-electric-app
+```
+
+This pulls the starter template, provisions cloud resources (a Neon database and an Electric Cloud sync service), writes credentials to your local `.env`, and adds `psql`, `claim`, and `deploy` scripts to `package.json`. See [Deployment](/deployment) for full details on both self-hosted and cloud options.
 
 ## Next steps
 
-Now that you have your docs running, explore these key features:
-
 <CardGroup cols={2}>
-
-<Card title="Write Content" icon="pen-to-square" href="/essentials/markdown">
-  Learn MDX syntax and start writing your documentation.
-</Card>
-
-<Card title="Customize style" icon="palette" href="/essentials/settings">
-  Make your docs match your brand perfectly.
-</Card>
-
-<Card title="Add code examples" icon="square-code" href="/essentials/code">
-  Include syntax-highlighted code blocks.
-</Card>
-
-<Card title="API documentation" icon="code" href="/api-reference/introduction">
-  Auto-generate API docs from OpenAPI specs.
-</Card>
-
+  <Card title="Shapes" icon="filter" href="/concepts/shapes">
+    Learn how to define partial replicas with SQL filters.
+  </Card>
+  <Card title="HTTP API" icon="globe" href="/api/http-overview">
+    Explore the full shape endpoint reference and protocol details.
+  </Card>
+  <Card title="Deployment" icon="server" href="/deployment">
+    Configure Electric for production with Docker Compose or Electric Cloud.
+  </Card>
+  <Card title="React integration" icon="react" href="/integrations/react">
+    Deeper guide to the `useShape` hook and React patterns.
+  </Card>
 </CardGroup>
-
-<Note>
-  **Need help?** See our [full documentation](https://mintlify.com/docs) or join our [community](https://mintlify.com/community).
-</Note>

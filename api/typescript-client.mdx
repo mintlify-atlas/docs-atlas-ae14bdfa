@@ -1,0 +1,251 @@
+---
+title: "@electric-sql/client: TypeScript package reference"
+description: "Complete reference for the @electric-sql/client package: install, all exports, ShapeStream, Shape, type guards, column mappers, and expression utilities."
+---
+
+The `@electric-sql/client` package is the official TypeScript client for Electric's real-time Postgres sync engine. This page documents every export from the package — classes, functions, constants, types, and utilities — along with install instructions and a quick-start example you can drop into any TypeScript project.
+
+## Installation
+
+```bash
+npm install @electric-sql/client
+```
+
+## Quick start
+
+```typescript
+import { ShapeStream, Shape } from '@electric-sql/client'
+
+// Low-level streaming
+const stream = new ShapeStream({
+  url: 'http://localhost:3000/v1/shape',
+  params: { table: 'todos' },
+})
+
+// High-level materialized view
+const shape = new Shape(stream)
+const rows = await shape.rows
+console.log(rows)
+
+shape.subscribe(({ rows }) => {
+  console.log('updated:', rows)
+})
+```
+
+## Classes
+
+### `ShapeStream`
+
+Low-level streaming client that reads updates from Electric using HTTP long polling or Server-Sent Events (SSE). It tracks the offset position and notifies subscribers when new messages arrive. See [ShapeStream and Shape class reference](/api/shape-stream) for the full API.
+
+```typescript
+const stream = new ShapeStream<{ id: string; title: string }>({
+  url: 'http://localhost:3000/v1/shape',
+  params: { table: 'todos' },
+  subscribe: true,
+})
+```
+
+### `Shape`
+
+High-level client that wraps a `ShapeStream` and maintains a materialized in-memory view of the shape as a `Map`. Notifies subscribers only when the shape reaches an up-to-date consistent state. See [ShapeStream and Shape class reference](/api/shape-stream) for the full API.
+
+```typescript
+const shape = new Shape(stream)
+const rows = await shape.rows          // waits for up-to-date
+const current = shape.currentRows      // synchronous, may be stale
+```
+
+## Type guards
+
+These functions narrow the `Message<T>` union type and are exported from the top level so you can use them without importing from sub-modules.
+
+### `isChangeMessage<T>(message)`
+
+Returns `true` when `message` is a `ChangeMessage<T>` (an insert, update, or delete).
+
+```typescript
+import { isChangeMessage } from '@electric-sql/client'
+
+stream.subscribe((messages) => {
+  messages.forEach((msg) => {
+    if (isChangeMessage(msg)) {
+      console.log(msg.headers.operation, msg.key, msg.value)
+    }
+  })
+})
+```
+
+**Signature:** `isChangeMessage<T extends Row<unknown> = Row>(message: Message<T>): message is ChangeMessage<T>`
+
+### `isControlMessage(message)`
+
+Returns `true` when `message` is a `ControlMessage` (e.g., `up-to-date` or `must-refetch`).
+
+```typescript
+import { isControlMessage } from '@electric-sql/client'
+
+stream.subscribe((messages) => {
+  messages.forEach((msg) => {
+    if (isControlMessage(msg)) {
+      console.log('control:', msg.headers.control)
+    }
+  })
+})
+```
+
+**Signature:** `isControlMessage<T extends Row<unknown> = Row>(message: Message<T>): message is ControlMessage`
+
+### `isVisibleInSnapshot(txid, snapshot)`
+
+Returns `true` when a transaction identified by `txid` was committed before a given Postgres snapshot. Useful when you need to determine whether a transaction's effects should be visible at a particular snapshot point.
+
+```typescript
+import { isVisibleInSnapshot } from '@electric-sql/client'
+
+const visible = isVisibleInSnapshot(txid, snapshot)
+```
+
+**Signature:** `isVisibleInSnapshot(txid: number | bigint | \`${bigint}\`, snapshot: PostgresSnapshot | NormalizedPgSnapshot): boolean`
+
+## `FetchError`
+
+Thrown by `ShapeStream` when a non-retryable HTTP error occurs. You can inspect `error.status` in the `onError` callback to decide whether to retry.
+
+```typescript
+import { FetchError } from '@electric-sql/client'
+
+const stream = new ShapeStream({
+  url: '...',
+  onError: (error) => {
+    if (error instanceof FetchError && error.status === 401) {
+      return { headers: { Authorization: `Bearer ${refreshToken()}` } }
+    }
+    return {} // retry with same params
+  },
+})
+```
+
+| Property | Type | Description |
+|---|---|---|
+| `status` | `number` | HTTP status code |
+| `text` | `string \| undefined` | Response body as text |
+| `json` | `object \| undefined` | Response body as JSON (if content-type was JSON) |
+| `headers` | `Record<string, string>` | Response headers |
+| `url` | `string` | URL that produced the error |
+
+## Column mappers
+
+Column mappers provide bidirectional transformation between database column names (snake_case) and application column names (camelCase). They are applied during both decode (database → app) and encode (app → WHERE clause).
+
+### `snakeCamelMapper(schema?)`
+
+Returns a `ColumnMapper` that automatically converts between `snake_case` and `camelCase`. Pass an optional `schema` argument (the database schema object) to constrain mapping to known columns.
+
+```typescript
+import { ShapeStream, snakeCamelMapper } from '@electric-sql/client'
+
+const stream = new ShapeStream({
+  url: 'http://localhost:3000/v1/shape',
+  params: { table: 'todos' },
+  columnMapper: snakeCamelMapper(),
+})
+// Database `created_at` becomes `createdAt` in your rows
+```
+
+### `createColumnMapper(mapping)`
+
+Returns a `ColumnMapper` from an explicit `Record<dbColumnName, appColumnName>` mapping. Use this when you need exact, deterministic control over name transformations.
+
+```typescript
+import { createColumnMapper } from '@electric-sql/client'
+
+const mapper = createColumnMapper({
+  user_id: 'userId',
+  created_at: 'createdAt',
+})
+```
+
+### `snakeToCamel(str)`
+
+Converts a single `snake_case` string to `camelCase`. Preserves leading/trailing underscores and handles consecutive underscores for injectivity (`user__id` → `user_Id`).
+
+**Signature:** `snakeToCamel(str: string): string`
+
+### `camelToSnake(str)`
+
+Converts a single `camelCase` string to `snake_case`. Handles consecutive capitals (acronyms): `userID` → `user_id`, `parseHTMLString` → `parse_html_string`.
+
+**Signature:** `camelToSnake(str: string): string`
+
+### `ColumnMapper` interface
+
+```typescript
+interface ColumnMapper {
+  decode: (dbColumnName: string) => string   // database → application
+  encode: (appColumnName: string) => string  // application → database
+}
+```
+
+## Expression utilities
+
+These utilities build structured WHERE and ORDER BY expressions for use in `ShapeStreamOptions.params` or `requestSnapshot`. Structured expressions let the client apply `columnMapper` encoding automatically before constructing the final SQL.
+
+### `compileExpression(expr, encode?)`
+
+Compiles a `SerializedExpression` tree into a SQL string. If `encode` is provided (a column name encoder function), column references are re-encoded before output.
+
+```typescript
+import { compileExpression } from '@electric-sql/client'
+
+const expr = { type: 'func', name: '=', args: [
+  { type: 'ref', column: 'userId' },
+  { type: 'val', paramIndex: 1 },
+] }
+const sql = compileExpression(expr, camelToSnake)
+// → `user_id = $1`
+```
+
+### `compileOrderBy(clauses, encode?)`
+
+Compiles an array of `SerializedOrderByClause` objects into an ORDER BY SQL string with optional column name encoding.
+
+```typescript
+import { compileOrderBy } from '@electric-sql/client'
+
+const clauses = [{ column: 'createdAt', direction: 'desc' }]
+const sql = compileOrderBy(clauses, camelToSnake)
+// → `user_created_at DESC`
+```
+
+## Constants
+
+### `ELECTRIC_PROTOCOL_QUERY_PARAMS`
+
+`Array<string>` — the list of query parameter names that are part of the Electric HTTP protocol (`offset`, `handle`, `live`, `cursor`, etc.). Use this in a proxy to forward only protocol parameters to the Electric server without leaking application-specific parameters.
+
+```typescript
+import { ELECTRIC_PROTOCOL_QUERY_PARAMS } from '@electric-sql/client'
+
+url.searchParams.forEach((v, k) => {
+  if (ELECTRIC_PROTOCOL_QUERY_PARAMS.includes(k))
+    origin.searchParams.set(k, v)
+})
+```
+
+### `BackoffDefaults`
+
+Default values for the exponential backoff configuration used in `ShapeStreamOptions.backoffOptions`.
+
+```typescript
+const BackoffDefaults = {
+  initialDelay: 1_000,   // ms
+  maxDelay: 32_000,      // ms
+  multiplier: 2,
+  maxRetries: Infinity,
+}
+```
+
+## Types
+
+All types exported from this package are documented in [Electric TypeScript type reference](/api/types). The most commonly used are `Row`, `Message<T>`, `ChangeMessage<T>`, `ControlMessage`, `ShapeStreamOptions`, and `Offset`.

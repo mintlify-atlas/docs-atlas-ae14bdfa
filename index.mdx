@@ -1,133 +1,91 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
-icon: 'star'
+title: "Electric: Real-time Postgres Sync Engine"
+description: "Electric syncs data from Postgres to any client or service in real time. Stream partial replicas using Shapes, integrate with React or TanStack DB, and build AI agents on live data."
 ---
 
-## Setting up
+Electric is a real-time sync engine for Postgres. It streams data out of Postgres into your apps, services, and AI agents — handling the hard parts of sync so you don't have to.
 
-Get your documentation site up and running in minutes.
-
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
-
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Get Electric running and sync your first Postgres table in minutes.
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="Core Concepts" icon="lightbulb" href="/concepts/shapes">
+    Understand Shapes, the sync protocol, and how Electric's architecture works.
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="HTTP API" icon="code" href="/api/http-overview">
+    Explore the low-level HTTP API that powers every Electric integration.
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="Electric Agents" icon="robot" href="/agents/overview">
+    Build durable AI agents that run on live Postgres data with the agents platform.
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## What is Electric?
 
-Everything you need to create world-class documentation.
+Electric is a read-path sync engine. It connects to your Postgres database and exposes a streaming HTTP API that lets clients subscribe to **Shapes** — filtered subsets of your data. When rows change in Postgres, Electric fans those changes out to all connected clients in real time.
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
+<CardGroup cols={3}>
+  <Card title="Shapes" icon="filter" href="/concepts/shapes">
+    Subscribe to any table with optional SQL WHERE filters for partial replication.
   </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
+  <Card title="HTTP API" icon="globe" href="/api/http-overview">
+    A simple, CDN-compatible HTTP API that any client can consume.
   </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
+  <Card title="Client SDKs" icon="brackets-curly" href="/api/typescript-client">
+    TypeScript and Elixir clients with React hooks and TanStack DB support.
   </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
-  </Card>
-</Columns>
+</CardGroup>
 
-## Make your content agent ready
+## Get started
 
-Make your docs work for humans and AI agents alike.
+<Steps>
+  <Step title="Run Electric with Docker">
+    Start Electric pointing at your Postgres database with logical replication enabled.
 
-<Columns cols={2}>
-  <Card
-    title="Prompt component"
-    icon="robot"
-    href="/agent-ready/prompt"
-  >
-    Embed shareable AI prompts readers can copy or open in Cursor.
-  </Card>
-  <Card
-    title="Visibility"
-    icon="eye"
-    href="/agent-ready/visibility"
-  >
-    Show different content to humans and agents reading your docs.
-  </Card>
-  <Card
-    title="Contextual menu"
-    icon="bolt"
-    href="/agent-ready/contextual"
-  >
-    Give readers one-click access to Claude, ChatGPT, Cursor, and more.
-  </Card>
-  <Card
-    title="AI coding tools"
-    icon="wand-magic-sparkles"
-    href="/ai-tools/claude-code"
-  >
-    Set up Claude Code, Cursor, or Windsurf with Mintlify's skill.
-  </Card>
-</Columns>
+    ```bash
+    docker run \
+      -e DATABASE_URL=postgresql://user:pass@host/db \
+      -p 3000:3000 \
+      electricsql/electric
+    ```
+  </Step>
+  <Step title="Sync your first shape">
+    Call the HTTP API to start syncing a table. Electric streams the initial snapshot and all subsequent changes.
 
-## Need inspiration?
+    ```bash
+    curl -i 'http://localhost:3000/v1/shape?table=todos&offset=-1'
+    ```
+  </Step>
+  <Step title="Integrate with your app">
+    Use the TypeScript client or React hook to pull live data into your application.
 
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+    ```tsx
+    import { useShape } from '@electric-sql/react'
+
+    function TodoList() {
+      const { data } = useShape({
+        url: 'http://localhost:3000/v1/shape',
+        params: { table: 'todos' },
+      })
+      return <ul>{data.map(t => <li key={t.id}>{t.title}</li>)}</ul>
+    }
+    ```
+  </Step>
+</Steps>
+
+## Explore the docs
+
+<CardGroup cols={2}>
+  <Card title="Guides" icon="map" href="/guides/auth-and-security">
+    Authentication, write patterns, CDN caching, and troubleshooting.
+  </Card>
+  <Card title="Integrations" icon="plug" href="/integrations/react">
+    React hooks, TanStack DB, Elixir client, and framework integrations.
+  </Card>
+  <Card title="Deployment" icon="server" href="/deployment">
+    Self-hosted Docker setup or Electric Cloud with zero-ops hosting.
+  </Card>
+  <Card title="Agents Platform" icon="brain" href="/agents/overview">
+    Durable AI agents with entity state, spawning, and shared state.
+  </Card>
+</CardGroup>
